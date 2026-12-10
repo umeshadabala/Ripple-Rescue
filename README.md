@@ -2,149 +2,107 @@
 
 > **Every second matters. Every resource counts.**
 
-Ripple-Rescue is an AI-assisted emergency response and relief supply-chain logistics platform built for **Virtual Prompt Wars**. It coordinates disaster intelligence, affected communities, warehouse inventories, response fleets, road-closure-aware routing, and human-authorised delivery planning across six collaborating specialist Python agents and a deterministic constrained optimiser.
+Ripple-Rescue is a real-time, multi-location emergency response and relief supply-chain coordination platform. It coordinates disaster intelligence, multi-region incidents, affected communities, warehouse inventories, response fleets, road-closure-aware routing, and human-authorised delivery planning across **nine specialist Python agents**, a **deterministic constrained optimiser**, **SQLAlchemy persistence**, and a **WebSocket real-time event stream**.
 
 ---
 
-## 1. Problem & Solution
-
-During rapid-onset flooding (simulated here across the **Vijayawada–Krishna district, Andhra Pradesh**), relief coordinators face fragmented spreadsheets, blocked river crossings, damaged vehicles, and competing shortages of drinking water, food rations, and medical kits.
-
-**Ripple-Rescue** unifies:
-- **Six computational Python specialist agents** orchestrated in a deterministic 10-stage pipeline.
-- **Deterministic constrained resource allocation** (never LLM-invented quantities) compared live against a **Nearest-Warehouse Baseline**.
-- **Real public API integrations** (Open-Meteo weather forecasts, OpenStreetMap + Leaflet geospatial mapping, OSRM road routing) with rate-limiting, caching, and transparent deterministic fallbacks.
-- **Human-in-the-loop authorisation gates** (`PENDING_APPROVAL -> APPROVED -> DISPATCHED -> IN_TRANSIT -> DELIVERED`) with atomic inventory reservation and zero negative stock.
-
----
-
-## 2. Architecture
+## 1. Architecture
 
 ```mermaid
 flowchart LR
-    Intake["STG-01: Incident Intake"] --> WX["STG-02: Weather Agent (Open-Meteo)"]
-    WX --> DEM["STG-03: Demand Agent"]
-    DEM --> INV["STG-04: Inventory Agent"]
-    INV --> FLT["STG-05: Fleet Agent"]
-    FLT --> RTE["STG-06: Route Agent (OSRM + Closures)"]
-    RTE --> OPT["STG-07: Deterministic Optimiser & Baseline"]
-    OPT --> VAL["STG-08: Constraint Validator"]
-    VAL --> DSP["STG-09: Dispatch Coordination Agent"]
-    DSP --> BRF["STG-10: Operational Briefing (Optional Gemini / Template)"]
+    WS["WebSocket /api/ws + EventBus"] --- ORCH["EmergencyOrchestrator (9 Agents)"]
+    ORCH --> A1["AGT-01: Weather Intelligence (Open-Meteo + NASA EONET)"]
+    A1 --> A2["AGT-02: Emergency Assessment"]
+    A2 --> A3["AGT-03: Demand Forecasting"]
+    A3 --> A4["AGT-04: Inventory Intelligence"]
+    A4 --> A5["AGT-05: Fleet Management"]
+    A5 --> A6["AGT-06: Route Intelligence (OSRM + Closures)"]
+    A6 --> A7["AGT-07: Resource Optimisation + Baseline"]
+    A7 --> A8["AGT-08: Dispatch Coordination"]
+    A8 --> A9["AGT-09: Monitoring & Verification + Briefing"]
+    A9 --> DB["SQLite / PostgreSQL (SQLAlchemy + Migrations)"]
 ```
 
-### Six Specialist Agents
+### Nine Specialist Agents
 
-1. **Weather Intelligence (`AGT-01`)**: Queries Open-Meteo (`temperature_2m`, `precipitation`, `precipitation_probability`, `wind_speed_10m`, `weather_code`), caches responses (`300s` TTL), classifies operational weather risk, and explicitly distinguishes forecasts from ground-level disaster confirmation.
-2. **Demand Assessment (`AGT-02`)**: Evaluates each community using population, severity, vulnerability, and available local supplies; calculates transparent priority scores (`0–100`) and category deficits (`water_liters`, `food_packs`, `medical_kits`) using configurable scoring weights.
-3. **Inventory Intelligence (`AGT-03`)**: Tracks available, reserved, and dispatched stock across multiple warehouses; enforces zero-negative-stock invariants and identifies regional shortages.
-4. **Fleet Management (`AGT-04`)**: Tracks vehicle IDs, locations, payload capacities (`kg`), status (`AVAILABLE`, `ASSIGNED`, `EN_ROUTE`, `UNAVAILABLE`), and prevents overlapping delivery assignments. Supports live breakdown simulation and recalculation.
-5. **Route Intelligence (`AGT-05`)**: Queries OSRM public demo (`lon,lat` coordinate ordering, `>= 1.05s` request spacing, GeoJSON geometry + alternatives) and checks polyline segments against simulated road closure circles; falls back cleanly to a deterministic local bypass model if OSRM is unavailable.
-6. **Dispatch Coordination (`AGT-06`)**: Packages validated allocations, fleet assignments, and advisory routes into structured proposals awaiting human approval and tracks state transitions.
-
----
-
-## 3. Deterministic Optimisation vs Nearest-Warehouse Baseline
-
-Quantities and vehicle assignments are computed **exclusively by deterministic Python algorithms** (`backend/app/services/optimiser.py`), never by an LLM:
-- **Unit Weights**: `1 L water = 1.0 kg`, `1 food pack = 1.2 kg`, `1 medical kit = 3.0 kg`.
-- **Optimised Strategy**: Ranks communities by Demand Agent priority score, avoids corridors intersecting active simulated road closures, and packs cargo by life-safety urgency (**Medical Kits -> Drinking Water -> Food Packs**) within strict warehouse stock and vehicle capacity bounds.
-- **Baseline Comparison**: Runs a Nearest-Warehouse Baseline (intake order, proportional cargo packing, nearest feasible depot) over the exact same scenario snapshot and computes actual deltas for total distance, fulfilled demand %, critical priority coverage %, and fleet utilisation %.
+1. **Weather Intelligence (`AGT-01`)**: Queries coordinate-based Open-Meteo forecasts and the NASA EONET v3 public disaster feed; detects heavy rain, wind, and temperature hazards; caches results (`300s` TTL) and retains stale cache or labelled fallback on outages.
+2. **Emergency Assessment (`AGT-02`)**: Combines incident severity, local meteorological risk multipliers, and nearby active hazards into escalation tiers.
+3. **Demand Forecasting (`AGT-03`)**: Computes community drinking water, food ration, and medical kit requirements, net deficits, and transparent priority scores (`0–100`) using configurable weights.
+4. **Inventory Intelligence (`AGT-04`)**: Tracks available, reserved, and dispatched stock across depots and enforces zero-negative-stock invariants.
+5. **Fleet Management (`AGT-05`)**: Tracks vehicle locations, drivers, payload capacities (`kg`), status, and prevents overlapping assignments.
+6. **Route Intelligence (`AGT-06`)**: Computes road routes via OSRM (`lon,lat` ordering, `>=1.05s` spacing, alternatives, GeoJSON geometry), evaluates active road closures and weather risks, and provides location-independent local bypass fallbacks on outage.
+7. **Resource Optimisation (`AGT-07`)**: Runs deterministic constrained allocation across competing incidents and compares results live against a Nearest-Warehouse Baseline.
+8. **Dispatch Coordination (`AGT-08`)**: Deconflicts IDs with active/completed records and packages proposals with milestone audit trails.
+9. **Monitoring & Verification (`AGT-09`)**: Audits stock bounds, capacity limits, unique vehicle locks, and valid destinations before compiling the operational briefing (optional Google GenAI summary or deterministic template).
 
 ---
 
-## 4. Simulated Data vs Live Public APIs
+## 2. Multi-Location & Real-Time Capabilities
 
-| Layer | Data Source | Live or Simulated |
+- **Global Geocoding**: Search any city, district, or place via `GET /api/geocode` (`CompositeGeocodingProvider`: Open-Meteo Geocoding primary + OpenStreetMap Nominatim fallback with rate limiting and caching).
+- **Selectable Regional Scenarios** (explicitly labelled as simulated scenario seeds):
+  1. `vijayawada-flood` — Vijayawada–Krishna Riverine Flood (Andhra Pradesh, India)
+  2. `himachal-cyclone` — Himachal Beas Cloudburst & Landslide (Himachal Pradesh, India)
+  3. `manila-typhoon` — Metro Manila & Marikina Typhoon Surge (Philippines)
+- **Live Incident & Resource Authoring**: Create incidents anywhere globally, add affected communities, add warehouses, adjust depot stock, register vehicles, simulate road closures or breakdowns, approve/reject proposals, and advance delivery milestones (`PENDING_APPROVAL -> APPROVED -> DISPATCHED -> IN_TRANSIT -> DELIVERED | FAILED`).
+- **Real-Time WebSocket Stream (`/api/ws`)**: Broadcasts sequenced, deduplicated domain events (`agent.progress`, `orchestration.completed`, `incident.created`, `inventory.updated`, `delivery.approved`, etc.) with 15s heartbeats and automatic client reconnection.
+
+---
+
+## 3. Data Sources & Persistence Transparency
+
+| Layer | Provider / Mechanism | Classification |
 |---|---|---|
-| Communities, populations, severities, initial supplies | `backend/app/services/scenario_data.py` | **Simulated** (Vijayawada–Krishna flood scenario) |
-| Warehouses, inventory balances, vehicles, road closures | `backend/app/services/scenario_data.py` | **Simulated** (resettable in-memory demo state) |
-| Weather observations | Open-Meteo Forecast API (`open-meteo-live`) | **Live Public API** (with labelled `deterministic-fallback` on outage) |
-| Road distances, ETAs, GeoJSON routes | OSRM Public Demo (`osrm-public-demo`) | **Live Public API** (with labelled `deterministic-local-fallback` on outage) |
-| Map tiles | OpenStreetMap (`tile.openstreetmap.org`) | **Live Public Tiles** via React Leaflet |
-| Operational briefing | Optional Google GenAI SDK (`gemini-2.5-flash`) | **Optional Live LLM** (uses `deterministic-template` when `GEMINI_API_KEY` is unset) |
+| Global Geocoding | Open-Meteo Geocoding + OSM Nominatim | Live Public APIs (cached `3600s`) |
+| Weather Intelligence | Open-Meteo Forecast API | Live Public API (cached `300s`, stale retention + fallback on error) |
+| Public Disaster Feed | NASA EONET v3 Open Events | Live Public API (`connected=false` honestly reported when unreachable) |
+| Road Routing | OSRM Public Demo + OSM Tiles | Live Estimated Routing (labelled `is_estimated=true`; local fallback on error) |
+| Incidents, Depots, Fleet | SQLAlchemy ORM (`backend/app/db/`) | Simulated scenario seeds + operator entries persisted in DB |
+| Operational Briefing | Google GenAI SDK (`GEMINI_API_KEY` optional) | Optional LLM summary (`deterministic-template` when unset) |
+
+**Database Persistence Note**:
+- Locally, Ripple-Rescue uses SQLite (`DATABASE_URL=sqlite:///./ripple_rescue.db`) with versioned migrations in `backend/app/db/migrations.py`.
+- For production Cloud Run deployments, Cloud Run local disk is ephemeral across container restarts/scale-to-zero; set `DATABASE_URL` to a managed PostgreSQL instance (e.g., Cloud SQL) for durable multi-revision persistence.
 
 ---
 
-## 5. API Endpoints
+## 4. Setup & Quality Gates
 
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/api/health` | Service health check and persistence mode |
-| `GET` | `/api/dashboard` | Full consolidated operational state |
-| `GET` | `/api/incidents` | Affected communities, demand scores, and weights |
-| `GET` | `/api/inventory` | Warehouse stock, reservations, dispatches, and shortages |
-| `GET` | `/api/fleet` | Vehicle fleet availability, capacity, and assignments |
-| `GET` | `/api/agents` | Six agent execution reports, 10-stage timeline, and briefing |
-| `GET` | `/api/weather` | Weather observations (`?refresh=true` bypasses TTL cache) |
-| `GET` | `/api/deliveries` | Delivery proposals and baseline vs optimised comparison |
-| `GET` | `/api/routes` | Evaluated corridors and active simulated hazard zones |
-| `POST` | `/api/simulation/run` | Re-run the 10-stage `EmergencyOrchestrator` pipeline |
-| `POST` | `/api/simulation/scenario` | Mutate road closures, vehicle breakdowns, or scoring weights |
-| `POST` | `/api/simulation/reset` | Reset scenario to clean Vijayawada–Krishna baseline |
-| `POST` | `/api/deliveries/{id}/approve` | Approve proposal and atomically reserve stock & vehicle |
-| `POST` | `/api/deliveries/{id}/status` | Advance delivery (`APPROVED -> DISPATCHED -> IN_TRANSIT -> DELIVERED`) |
-
----
-
-## 6. Local Setup & Testing
-
-### Prerequisites
-- Python 3.12+
-- Node.js 20+
-
-### Backend & Frontend Setup
+### Local Development
 
 ```bash
 cp .env.example .env
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-cd frontend
-npm install
-npm run build
-cd ..
+npm --prefix frontend install
+npm --prefix frontend run build
 
-# Start single-server production app on http://0.0.0.0:8080
-.venv/bin/uvicorn backend.app.main:app --host 0.0.0.0 --port 8080
+# Run production-style single server on http://127.0.0.1:8080
+.venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8080
 ```
 
-For frontend hot-reload during development:
+### Reproducible Quality & Test Commands
+
+Run the entire backend + frontend quality pipeline with one command:
 ```bash
-# Terminal 1
-.venv/bin/uvicorn backend.app.main:app --reload --port 8080
-# Terminal 2
-npm --prefix frontend run dev
+./scripts/quality.sh
 ```
 
-### Automated Tests
-
-```bash
-.venv/bin/pytest -v backend/tests
-npm --prefix frontend test
-```
+Individual commands:
+- **Backend lint & format**: `.venv/bin/ruff check backend && .venv/bin/ruff format --check backend`
+- **Backend typecheck**: `.venv/bin/mypy backend`
+- **Backend tests + coverage**: `.venv/bin/pytest -v --cov=backend/app --cov-report=term-missing backend/tests`
+- **Frontend complete quality pipeline**: `npm --prefix frontend run quality` (runs `eslint`, `prettier --check`, `tsc -b --noEmit`, `vitest run`, and `vite build`)
 
 ---
 
-## 7. Environment Variables
-
-See `.env.example` for all supported variables:
-- `APP_ENV`, `PORT` (default `8080`), `CORS_ORIGINS`
-- `GEMINI_API_KEY` (optional; leave blank for 100% deterministic mode), `GEMINI_MODEL` (default `gemini-2.5-flash`)
-- `OPEN_METEO_BASE_URL`, `OSRM_BASE_URL`, `EXTERNAL_API_TIMEOUT_SECONDS`, `WEATHER_CACHE_TTL_SECONDS`, `OSRM_MIN_INTERVAL_SECONDS`
-
----
-
-## 8. Google Cloud Run Deployment (`asia-south1`)
-
-Single multi-stage `Dockerfile` builds `frontend/dist` and serves both `/api/*` and the SPA from FastAPI on `0.0.0.0:$PORT`.
+## 5. Cloud Run Deployment (`asia-south1`)
 
 ```bash
-# Build & test locally with Docker
 docker build -t ripple-rescue:local .
 docker run --rm -p 8080:8080 ripple-rescue:local
 
-# Deploy from source to Google Cloud Run (service: resqnet, region: asia-south1)
 gcloud run deploy resqnet \
   --source . \
   --region asia-south1 \
@@ -154,14 +112,7 @@ gcloud run deploy resqnet \
   --max-instances 2 \
   --cpu 1 \
   --memory 512Mi \
-  --set-env-vars "APP_ENV=production,CORS_ORIGINS=https://resqnet-REGION.run.app"
+  --set-env-vars "APP_ENV=production,CORS_ORIGINS=https://resqnet-REGION.run.app,DATABASE_URL=postgresql+psycopg://..."
 ```
 
-Inject `GEMINI_API_KEY` via Cloud Run Secret Manager (`--set-secrets="GEMINI_API_KEY=gemini-api-key:latest"`) if optional Gemini summaries are desired.
-
----
-
-## 9. Limitations & Responsible-Use Statement
-
-- **Persistence**: Uses single-instance in-memory state (`SimulationStateStore`) guarded by `asyncio.Lock`. State resets when Cloud Run scales to zero or restarts; this is a demo persistence model, not durable production storage.
-- **Responsible Use**: **Prototype simulation only.** No real-world emergency dispatches or external calls are made. All routes, weather readings, and allocation proposals are advisory and require human authorisation and independent field safety verification before any real-world operational use.
+Inject `GEMINI_API_KEY` and `DATABASE_URL` via Cloud Run Secret Manager—never commit `.env` or secrets to Git.

@@ -4,6 +4,9 @@ import type {
   DeliveryProposal,
   DeliveryStatus,
   DemandWeights,
+  GeocodedLocation,
+  IncidentLifecycleStatus,
+  SupplyBundle,
   WeatherObservation,
 } from "../types/api";
 
@@ -24,7 +27,7 @@ async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
         detail = String(errBody.detail);
       }
     } catch {
-      // keep default HTTP message
+      // keep HTTP message
     }
     throw new Error(detail);
   }
@@ -33,6 +36,17 @@ async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const apiClient = {
   getDashboard: () => apiRequest<DashboardResponse>("/api/dashboard"),
+
+  searchLocations: (query: string, limit = 5) =>
+    apiRequest<{ query: string; results: GeocodedLocation[]; error: string | null }>(
+      `/api/geocode?q=${encodeURIComponent(query)}&limit=${limit}`
+    ),
+
+  switchScenario: (scenarioId: string) =>
+    apiRequest<DashboardResponse>("/api/scenarios/switch", {
+      method: "POST",
+      body: JSON.stringify({ scenario_id: scenarioId }),
+    }),
 
   runSimulation: (payload?: { weights?: DemandWeights; refresh_weather?: boolean }) =>
     apiRequest<DashboardResponse>("/api/simulation/run", {
@@ -49,6 +63,79 @@ export const apiClient = {
     apiRequest<{ observations: WeatherObservation[]; cached_ttl_seconds: number }>(
       "/api/weather?refresh=true"
     ),
+
+  createIncident: (payload: {
+    title: string;
+    incident_type: string;
+    location_name: string;
+    region: string;
+    country: string;
+    coordinates: Coordinates;
+    severity_score: number;
+    affected_population: number;
+    notes: string;
+  }) =>
+    apiRequest<DashboardResponse>("/api/incidents", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateIncident: (
+    incidentId: string,
+    payload: {
+      severity_score?: number;
+      affected_population?: number;
+      status?: IncidentLifecycleStatus;
+    }
+  ) =>
+    apiRequest<DashboardResponse>(`/api/incidents/${encodeURIComponent(incidentId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  createCommunity: (payload: {
+    incident_id: string;
+    name: string;
+    district: string;
+    coordinates: Coordinates;
+    population: number;
+    severity_score: number;
+    vulnerability_index: number;
+  }) =>
+    apiRequest<DashboardResponse>("/api/communities", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  createWarehouse: (payload: {
+    name: string;
+    region: string;
+    country: string;
+    coordinates: Coordinates;
+    initial_stock: SupplyBundle;
+  }) =>
+    apiRequest<DashboardResponse>("/api/warehouses", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateWarehouseStock: (warehouseId: string, stock: SupplyBundle) =>
+    apiRequest<DashboardResponse>(`/api/warehouses/${encodeURIComponent(warehouseId)}/stock`, {
+      method: "PUT",
+      body: JSON.stringify(stock),
+    }),
+
+  createVehicle: (payload: {
+    callsign: string;
+    vehicle_type: string;
+    driver_name: string;
+    home_warehouse_id: string;
+    capacity_kg: number;
+  }) =>
+    apiRequest<DashboardResponse>("/api/vehicles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   toggleRoadClosure: (hazardId: string, active?: boolean) =>
     apiRequest<DashboardResponse>("/api/simulation/scenario", {
@@ -91,14 +178,21 @@ export const apiClient = {
       }),
     }),
 
-  approveDelivery: (deliveryId: string) =>
+  approveDelivery: (deliveryId: string, reason?: string) =>
     apiRequest<DeliveryProposal>(`/api/deliveries/${encodeURIComponent(deliveryId)}/approve`, {
       method: "POST",
+      body: JSON.stringify({ reason }),
     }),
 
-  updateDeliveryStatus: (deliveryId: string, status: DeliveryStatus) =>
+  rejectDelivery: (deliveryId: string, reason?: string) =>
+    apiRequest<DeliveryProposal>(`/api/deliveries/${encodeURIComponent(deliveryId)}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+
+  updateDeliveryStatus: (deliveryId: string, status: DeliveryStatus, note?: string) =>
     apiRequest<DeliveryProposal>(`/api/deliveries/${encodeURIComponent(deliveryId)}/status`, {
       method: "POST",
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, note }),
     }),
 };

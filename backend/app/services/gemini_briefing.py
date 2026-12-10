@@ -3,7 +3,7 @@
 import asyncio
 import json
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from backend.app.core.config import Settings
 from backend.app.models.domain import (
@@ -23,16 +23,12 @@ def build_deterministic_briefing(
 ) -> OperationalBriefing:
     """Create a deterministic structured operational briefing without an LLM."""
     now_iso = datetime.now(timezone.utc).isoformat()
-    top_comm = (
-        max(assessments, key=lambda a: a.priority_score) if assessments else None
-    )
+    top_comm = max(assessments, key=lambda a: a.priority_score) if assessments else None
     total_pop = sum(a.population for a in assessments)
-    high_risk_weather = [
-        w for w in weather if w.risk_level.value in {"CRITICAL", "HIGH"}
-    ]
+    high_risk_weather = [w for w in weather if w.risk_level.value in {"CRITICAL", "HIGH"}]
 
     headline = (
-        f"Vijayawada-Krishna Flood Response: {len(proposals)} proposals staged across "
+        f"Multi-Incident Relief Response: {len(proposals)} proposals staged across "
         f"{len(assessments)} communities ({total_pop:,} residents)"
     )
     if top_comm:
@@ -55,13 +51,13 @@ def build_deterministic_briefing(
     tradeoffs_summary = " ".join(comparison.tradeoffs)
 
     actions = [
-        f"Review and authorise {len(proposals)} pending delivery proposal(s) before physical dispatch.",
-        "Verify active road closure boundaries (Prakasham Barrage / NH corridors) with district field teams.",
+        f"Review and authorise or reject {len(proposals)} pending delivery proposal(s) before dispatch.",
+        "Verify active road closure boundaries and weather conditions with local field teams.",
     ]
     if comparison.optimised.fulfilled_demand_pct < 100.0:
         actions.append(
-            f"Current regional inventory meets {comparison.optimised.fulfilled_demand_pct}% of total demand; "
-            "request state-level replenishment for remaining water and ration deficits."
+            f"Current warehouse inventory covers {comparison.optimised.fulfilled_demand_pct}% of total demand; "
+            "request regional replenishment for remaining water and ration deficits."
         )
 
     return OperationalBriefing(
@@ -81,11 +77,9 @@ async def generate_operational_briefing(
     proposals: List[DeliveryProposal],
     comparison: OptimisationComparison,
     weather: List[WeatherObservation],
-) -> tuple[OperationalBriefing, Optional[str]]:
+) -> Tuple[OperationalBriefing, Optional[str]]:
     """Optionally summarize structured findings via Google GenAI SDK; never alters allocations."""
-    fallback = build_deterministic_briefing(
-        assessments, proposals, comparison, weather
-    )
+    fallback = build_deterministic_briefing(assessments, proposals, comparison, weather)
     api_key = (settings.gemini_api_key or "").strip()
     if not api_key:
         return fallback, None

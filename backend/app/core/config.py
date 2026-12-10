@@ -20,14 +20,23 @@ class Settings(BaseSettings):
     port: int = 8080
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080"
 
+    database_url: str = "sqlite:///./ripple_rescue.db"
+
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
 
     open_meteo_base_url: str = "https://api.open-meteo.com/v1/forecast"
+    open_meteo_geocoding_url: str = "https://geocoding-api.open-meteo.com/v1/search"
+    nominatim_geocoding_url: str = "https://nominatim.openstreetmap.org/search"
     osrm_base_url: str = "https://router.project-osrm.org"
+    disaster_feed_url: str = "https://eonet.gsfc.nasa.gov/api/v3/events"
+
     external_api_timeout_seconds: float = 8.0
     weather_cache_ttl_seconds: int = 300
+    geocode_cache_ttl_seconds: int = 3600
+    disaster_feed_cache_ttl_seconds: int = 300
     osrm_min_interval_seconds: float = 1.05
+    geocode_min_interval_seconds: float = 1.05
 
     @property
     def cors_origin_list(self) -> List[str]:

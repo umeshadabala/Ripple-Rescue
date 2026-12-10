@@ -1,4 +1,4 @@
-"""OSRM road routing client with rate limiting, hazard intersection checks, and deterministic fallback."""
+"""OSRM road routing provider with rate limiting, hazard avoidance, and location-agnostic fallback."""
 
 import asyncio
 import math
@@ -8,7 +8,12 @@ from typing import Dict, List, Optional, Tuple
 import httpx
 
 from backend.app.core.config import Settings
-from backend.app.models.domain import Coordinates, HazardZone, RouteAssessment
+from backend.app.models.domain import (
+    Coordinates,
+    HazardZone,
+    RouteAssessment,
+    SeverityTier,
+)
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -18,15 +23,11 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     phi2 = math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
     dlambda = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dphi / 2.0) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
-    )
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
 def _project_km(lat: float, lon: float, ref_lat: float, ref_lon: float) -> Tuple[float, float]:
-    """Local equirectangular projection in kilometers relative to reference coordinate."""
     y = (lat - ref_lat) * 111.32
     x = (lon - ref_lon) * 111.32 * math.cos(math.radians(ref_lat))
     return x, y
@@ -70,24 +71,48 @@ def find_intersecting_hazards(
     return hit_ids
 
 
-class RoutingClient:
-    """Async OSRM routing client enforcing >=1 req/s rate limits and hazard avoidance."""
+def _perpendicular_detour_waypoints(
+    origin: Coordinates, destination: Coordinates, hazard: HazardZone
+) -> List[Tuple[float, float]]:
+    """Generate location-independent lateral bypass waypoints around a hazard circle."""
+    mid_lat = (origin.lat + destination.lat) / 2.0
+    mid_lon = (origin.lon + destination.lon) / 2.0
+    dlat = destination.lat - origin.lat
+    dlon = destination.lon - origin.lon
+    norm = math.hypot(dlat, dlon) or 1e-6
+    # Offset perpendicular to corridor by ~2.5 * hazard radius in degrees
+    offset_deg = max(0.025, (hazard.radius_km * 2.5) / 111.32)
+    perp_lat = -dlon / norm
+    perp_lon = dlat / norm
+    return [
+        (round(mid_lat + perp_lat * offset_deg, 5), round(mid_lon + perp_lon * offset_deg, 5)),
+        (round(mid_lat - perp_lat * offset_deg, 5), round(mid_lon - perp_lon * offset_deg, 5)),
+        (
+            round(hazard.coordinates.lat + perp_lat * offset_deg * 1.4, 5),
+            round(hazard.coordinates.lon + perp_lon * offset_deg * 1.4, 5),
+        ),
+        (
+            round(hazard.coordinates.lat - perp_lat * offset_deg * 1.4, 5),
+            round(hazard.coordinates.lon - perp_lon * offset_deg * 1.4, 5),
+        ),
+    ]
+
+
+class OSRMRoutingProvider:
+    """Async OSRM routing provider with rate limiting, caching, and global bypass fallback."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._rate_lock = asyncio.Lock()
         self._last_request_mono: float = 0.0
-        # Cache raw OSRM routes keyed by rounded (origin_lat, origin_lon, dest_lat, dest_lon)
         self._route_cache: Dict[
             Tuple[float, float, float, float], List[Tuple[float, float, List[Tuple[float, float]]]]
         ] = {}
 
     def clear_cache(self) -> None:
-        """Clear cached OSRM responses."""
         self._route_cache.clear()
 
     async def _respect_rate_limit(self) -> None:
-        """Enforce minimum interval between outbound requests to public OSRM demo."""
         async with self._rate_lock:
             now = time.monotonic()
             elapsed = now - self._last_request_mono
@@ -98,8 +123,7 @@ class RoutingClient:
 
     async def _fetch_osrm_candidates(
         self, origin: Coordinates, destination: Coordinates
-    ) -> List[Tuple[float, float, List[Tuple[float, float]]]]:
-        """Query OSRM using longitude,latitude order and return (dist_km, dur_min, latlon_pts)."""
+    ) -> Tuple[List[Tuple[float, float, List[Tuple[float, float]]]], bool]:
         cache_key = (
             round(origin.lat, 4),
             round(origin.lon, 4),
@@ -107,11 +131,12 @@ class RoutingClient:
             round(destination.lon, 4),
         )
         if cache_key in self._route_cache:
-            return self._route_cache[cache_key]
+            return self._route_cache[cache_key], True
 
         await self._respect_rate_limit()
-        # OSRM requires longitude,latitude coordinate ordering
-        coord_path = f"{origin.lon:.6f},{origin.lat:.6f};{destination.lon:.6f},{destination.lat:.6f}"
+        coord_path = (
+            f"{origin.lon:.6f},{origin.lat:.6f};{destination.lon:.6f},{destination.lat:.6f}"
+        )
         url = f"{self.settings.osrm_base_url}/route/v1/driving/{coord_path}"
         params = {
             "alternatives": "true",
@@ -119,9 +144,7 @@ class RoutingClient:
             "geometries": "geojson",
         }
 
-        async with httpx.AsyncClient(
-            timeout=self.settings.external_api_timeout_seconds
-        ) as client:
+        async with httpx.AsyncClient(timeout=self.settings.external_api_timeout_seconds) as client:
             resp = await client.get(url, params=params)
             resp.raise_for_status()
             payload = resp.json()
@@ -143,7 +166,7 @@ class RoutingClient:
             raise ValueError("OSRM returned empty geometry.")
 
         self._route_cache[cache_key] = parsed
-        return parsed
+        return parsed, False
 
     def _build_local_fallback_route(
         self,
@@ -155,21 +178,18 @@ class RoutingClient:
         destination_name: str,
         destination: Coordinates,
         hazards: List[HazardZone],
+        weather_risk: SeverityTier,
     ) -> RouteAssessment:
-        """Compute deterministic road-factor route or eastern detour around active closures."""
         direct_pts = [(origin.lat, origin.lon), (destination.lat, destination.lon)]
         hits = find_intersecting_hazards(direct_pts, hazards)
         detour_applied = False
         geometry = direct_pts
 
         if hits:
-            # Deterministic Kanaka Durga Varadhi / Eastern Bypass waypoint (south-east of Prakasham Barrage)
-            # If the detour still hits a hazard, push further east.
-            candidates = [
-                (16.4865, 80.6255),
-                (16.4980, 80.6680),
-                (16.5600, 80.6200),
-            ]
+            active_hits = [h for h in hazards if h.id in hits]
+            candidates: List[Tuple[float, float]] = []
+            for hz in active_hits:
+                candidates.extend(_perpendicular_detour_waypoints(origin, destination, hz))
             for wp in candidates:
                 candidate_geom = [
                     (origin.lat, origin.lon),
@@ -186,10 +206,9 @@ class RoutingClient:
             haversine_km(geometry[i][0], geometry[i][1], geometry[i + 1][0], geometry[i + 1][1])
             for i in range(len(geometry) - 1)
         )
-        # Apply realistic urban/arterial road tortuosity factor
-        road_km = round(max(1.2, straight_km * 1.28), 2)
-        # Assume conservative 32 km/h flood-response convoy speed
-        duration_min = round((road_km / 32.0) * 60.0, 1)
+        road_km = round(max(0.8, straight_km * 1.28), 2)
+        speed_kmh = 26.0 if weather_risk in (SeverityTier.HIGH, SeverityTier.CRITICAL) else 34.0
+        duration_min = round((road_km / speed_kmh) * 60.0, 1)
 
         return RouteAssessment(
             route_id=route_id,
@@ -202,8 +221,10 @@ class RoutingClient:
             geometry_latlon=geometry,
             intersects_hazard=bool(hits),
             intersecting_hazard_ids=hits,
+            weather_risk=weather_risk,
             detour_applied=detour_applied,
             source="deterministic-local-fallback",
+            is_estimated=True,
             confidence=0.62 if not hits else 0.35,
         )
 
@@ -217,20 +238,26 @@ class RoutingClient:
         destination_name: str,
         destination: Coordinates,
         hazards: List[HazardZone],
+        weather_risk: SeverityTier = SeverityTier.LOW,
     ) -> Tuple[RouteAssessment, Optional[str]]:
-        """Assess route via OSRM alternatives first, falling back locally on failure."""
         try:
-            candidates = await self._fetch_osrm_candidates(origin, destination)
+            candidates, was_cached = await self._fetch_osrm_candidates(origin, destination)
             evaluated = []
             for dist_km, dur_min, geom in candidates:
                 hits = find_intersecting_hazards(geom, hazards)
                 evaluated.append((bool(hits), dist_km, dur_min, geom, hits))
 
-            # Prefer non-intersecting route with shortest distance
             evaluated.sort(key=lambda item: (item[0], item[1]))
             intersects, dist_km, dur_min, geom, hits = evaluated[0]
 
-            # If primary OSRM routes all intersect an active road closure, check deterministic detour
+            # Adjust ETA modestly for severe weather risk
+            weather_factor = (
+                1.25
+                if weather_risk == SeverityTier.CRITICAL
+                else (1.15 if weather_risk == SeverityTier.HIGH else 1.0)
+            )
+            adjusted_dur = round(dur_min * weather_factor, 1)
+
             if intersects:
                 detour = self._build_local_fallback_route(
                     route_id,
@@ -241,11 +268,12 @@ class RoutingClient:
                     destination_name,
                     destination,
                     hazards,
+                    weather_risk,
                 )
                 if not detour.intersects_hazard:
                     return (
                         detour,
-                        f"OSRM routes between {origin_id} and {destination_id} crossed active closure {hits}; applied advisory bypass corridor.",
+                        f"OSRM corridor {origin_id}->{destination_id} crossed closure {hits}; applied advisory bypass corridor.",
                     )
 
             return (
@@ -256,12 +284,14 @@ class RoutingClient:
                     destination_id=destination_id,
                     destination_name=destination_name,
                     distance_km=dist_km,
-                    duration_minutes=dur_min,
+                    duration_minutes=adjusted_dur,
                     geometry_latlon=geom,
                     intersects_hazard=intersects,
                     intersecting_hazard_ids=hits,
+                    weather_risk=weather_risk,
                     detour_applied=False,
-                    source="osrm-public-demo",
+                    source="osrm-cached" if was_cached else "osrm-public-demo",
+                    is_estimated=True,
                     confidence=0.90 if not intersects else 0.40,
                 ),
                 None,
@@ -276,9 +306,10 @@ class RoutingClient:
                 destination_name,
                 destination,
                 hazards,
+                weather_risk,
             )
-            warning = (
+            warn = (
                 f"OSRM unavailable for {origin_id}->{destination_id} ({type(exc).__name__}); "
-                "using deterministic local fallback route."
+                "using deterministic local fallback estimate."
             )
-            return fallback, warning
+            return fallback, warn

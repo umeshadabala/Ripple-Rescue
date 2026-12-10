@@ -1,108 +1,220 @@
-"""Thread/async-safe in-memory state store for the single-instance Cloud Run demo."""
+"""Persistent, async-lock-guarded multi-location state store with WebSocket event broadcasting."""
 
 import asyncio
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from fastapi import HTTPException, status
 
 from backend.app.agents.orchestrator import EmergencyOrchestrator
 from backend.app.core.config import Settings
+from backend.app.core.logging import get_logger
+from backend.app.db.database import DatabaseRepository, PersistedSnapshot
 from backend.app.models.api import (
     AgentsResponse,
+    CreateCommunityRequest,
+    CreateIncidentRequest,
+    CreateVehicleRequest,
+    CreateWarehouseRequest,
+    DashboardKPIs,
     DashboardResponse,
     DeliveriesResponse,
+    EventsHistoryResponse,
     FleetResponse,
+    GeocodeSearchResponse,
     IncidentsResponse,
     InventoryResponse,
     RoutesResponse,
     ScenarioUpdateRequest,
+    UpdateIncidentRequest,
+    UpdateWarehouseStockRequest,
     WeatherResponse,
 )
 from backend.app.models.domain import (
+    VALID_DELIVERY_TRANSITIONS,
+    AffectedCommunity,
     AgentExecutionReport,
     AgentTimelineEvent,
+    AuditLogEntry,
     CommunityDemandAssessment,
-    CommunityIncident,
     Coordinates,
     CriticalAlert,
+    DeliveryMilestone,
     DeliveryProposal,
     DeliveryStatus,
     DemandWeights,
+    DisasterFeedStatus,
+    EmergencyIncident,
     HazardZone,
+    IncidentExposureAssessment,
     OperationalBriefing,
     OptimisationComparison,
+    OrchestrationRunTrace,
     RouteAssessment,
     SupplyBundle,
-    VALID_DELIVERY_TRANSITIONS,
     Vehicle,
     VehicleStatus,
     Warehouse,
     WeatherObservation,
 )
-from backend.app.services.routing_client import RoutingClient
-from backend.app.services.scenario_data import (
-    build_initial_communities,
-    build_initial_hazards,
-    build_initial_vehicles,
-    build_initial_warehouses,
+from backend.app.providers.base import (
+    DisasterFeedProvider,
+    GeocodingProvider,
+    RoutingProvider,
+    WeatherProvider,
 )
-from backend.app.services.weather_client import WeatherClient
+from backend.app.providers.disaster_feed_provider import NasaEonetFeedProvider
+from backend.app.providers.geocoding_provider import CompositeGeocodingProvider
+from backend.app.providers.routing_provider import OSRMRoutingProvider
+from backend.app.providers.weather_provider import OpenMeteoWeatherProvider
+from backend.app.services.event_bus import EventBus
+from backend.app.services.scenario_data import build_scenario, list_scenarios
+
+logger = get_logger(__name__)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 class SimulationStateStore:
-    """Async-lock-guarded simulation state with atomic stock & fleet transitions."""
+    """Thread/async-safe operational store backed by SQLAlchemy + EventBus."""
 
     def __init__(
         self,
         settings: Settings,
-        weather_client: Optional[WeatherClient] = None,
-        routing_client: Optional[RoutingClient] = None,
+        db: Optional[DatabaseRepository] = None,
+        weather_provider: Optional[WeatherProvider] = None,
+        geocoding_provider: Optional[GeocodingProvider] = None,
+        routing_provider: Optional[RoutingProvider] = None,
+        disaster_feed_provider: Optional[DisasterFeedProvider] = None,
+        event_bus: Optional[EventBus] = None,
     ) -> None:
         self.settings = settings
-        self.weather_client = weather_client or WeatherClient(settings)
-        self.routing_client = routing_client or RoutingClient(settings)
+        self.db = db or DatabaseRepository(settings.database_url)
+        self.event_bus = event_bus or EventBus()
+        self.weather_provider = weather_provider or OpenMeteoWeatherProvider(settings)
+        self.geocoding_provider = geocoding_provider or CompositeGeocodingProvider(settings)
+        self.routing_provider = routing_provider or OSRMRoutingProvider(settings)
+        self.disaster_feed_provider = disaster_feed_provider or NasaEonetFeedProvider(settings)
         self.orchestrator = EmergencyOrchestrator(
-            settings, self.weather_client, self.routing_client
+            settings=settings,
+            weather_provider=self.weather_provider,
+            routing_provider=self.routing_provider,
+            disaster_feed_provider=self.disaster_feed_provider,
+            event_bus=self.event_bus,
         )
         self._lock = asyncio.Lock()
         self._initialized = False
-        self._reset_fields()
+        self._load_seed_fields("vijayawada-flood")
 
-    def _reset_fields(self) -> None:
+    def _load_seed_fields(self, scenario_id: str) -> None:
+        seed = build_scenario(scenario_id)
+        self.active_scenario_id: str = scenario_id
         self.simulation_tick: int = 0
-        self.last_run_at: str = datetime.now(timezone.utc).isoformat()
+        self.last_run_at: str = _now_iso()
         self.pipeline_duration_ms: float = 0.0
         self.weights: DemandWeights = DemandWeights()
-        self.communities: List[CommunityIncident] = build_initial_communities()
-        self.warehouses: List[Warehouse] = build_initial_warehouses()
-        self.vehicles: List[Vehicle] = build_initial_vehicles()
-        self.hazards: List[HazardZone] = build_initial_hazards()
+        self.emergency_incidents: List[EmergencyIncident] = seed.emergency_incidents
+        self.communities: List[AffectedCommunity] = seed.communities
+        self.warehouses: List[Warehouse] = seed.warehouses
+        self.vehicles: List[Vehicle] = seed.vehicles
+        self.hazards: List[HazardZone] = seed.hazards
         self.weather: List[WeatherObservation] = []
+        self.disaster_feed: DisasterFeedStatus = DisasterFeedStatus(
+            connected=False, source="NASA EONET v3"
+        )
+        self.incident_assessments: List[IncidentExposureAssessment] = []
         self.demand_assessments: List[CommunityDemandAssessment] = []
         self.routes: List[RouteAssessment] = []
         self.deliveries: List[DeliveryProposal] = []
         self.optimisation: Optional[OptimisationComparison] = None
         self.agents: List[AgentExecutionReport] = []
         self.timeline: List[AgentTimelineEvent] = []
+        self.run_history: List[OrchestrationRunTrace] = []
         self.alerts: List[CriticalAlert] = []
         self.briefing: Optional[OperationalBriefing] = None
+        self.audit_log: List[AuditLogEntry] = []
+
+    def _append_audit(
+        self, actor: str, action: str, entity_type: str, entity_id: str, detail: str
+    ) -> None:
+        entry = AuditLogEntry(
+            id=f"AUD-{len(self.audit_log) + 1:05d}-{int(datetime.now(timezone.utc).timestamp() * 1000) % 10000}",
+            timestamp=_now_iso(),
+            actor=actor,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            detail=detail,
+        )
+        self.audit_log.append(entry)
+        if len(self.audit_log) > 150:
+            self.audit_log = self.audit_log[-150:]
+
+    def _persist_locked(self) -> None:
+        snapshot = PersistedSnapshot(
+            active_scenario_id=self.active_scenario_id,
+            simulation_tick=self.simulation_tick,
+            last_run_at=self.last_run_at,
+            pipeline_duration_ms=self.pipeline_duration_ms,
+            weights=self.weights,
+            emergency_incidents=self.emergency_incidents,
+            communities=self.communities,
+            warehouses=self.warehouses,
+            vehicles=self.vehicles,
+            hazards=self.hazards,
+            deliveries=self.deliveries,
+            run_history=self.run_history,
+            audit_log=self.audit_log,
+        )
+        self.db.save_snapshot(snapshot)
 
     async def ensure_initialized(self) -> None:
-        """Lazily run the initial simulation cycle if not yet populated."""
+        """Load persisted DB snapshot or seed & run initial orchestration."""
         if self._initialized:
             return
         async with self._lock:
-            if not self._initialized:
-                await self._run_orchestrator_locked(refresh_weather=False)
-                self._initialized = True
+            if self._initialized:
+                return
+            saved = self.db.load_snapshot()
+            if saved is not None and (saved.emergency_incidents or saved.communities):
+                self.active_scenario_id = saved.active_scenario_id
+                self.simulation_tick = saved.simulation_tick
+                self.last_run_at = saved.last_run_at
+                self.pipeline_duration_ms = saved.pipeline_duration_ms
+                self.weights = saved.weights
+                self.emergency_incidents = saved.emergency_incidents
+                self.communities = saved.communities
+                self.warehouses = saved.warehouses
+                self.vehicles = saved.vehicles
+                self.hazards = saved.hazards
+                self.deliveries = saved.deliveries
+                self.run_history = saved.run_history
+                self.audit_log = saved.audit_log
+                await self._run_orchestrator_locked(
+                    refresh_weather=False, triggered_by="startup-hydrate"
+                )
+            else:
+                self._append_audit(
+                    "system",
+                    "scenario.seeded",
+                    "scenario",
+                    self.active_scenario_id,
+                    f"Seeded initial scenario '{self.active_scenario_id}'.",
+                )
+                await self._run_orchestrator_locked(
+                    refresh_weather=False, triggered_by="startup-seed"
+                )
+            self._initialized = True
 
-    async def _run_orchestrator_locked(self, refresh_weather: bool = False) -> None:
-        """Execute orchestrator while preserving already-approved/active deliveries."""
-        preserved = [
-            d for d in self.deliveries if d.status != DeliveryStatus.PENDING_APPROVAL
-        ]
+    async def _run_orchestrator_locked(
+        self, refresh_weather: bool = False, triggered_by: str = "operator"
+    ) -> None:
+        preserved = [d for d in self.deliveries if d.status != DeliveryStatus.PENDING_APPROVAL]
         output = await self.orchestrator.run(
+            scenario_id=self.active_scenario_id,
+            emergency_incidents=self.emergency_incidents,
             communities=self.communities,
             warehouses=self.warehouses,
             vehicles=self.vehicles,
@@ -110,45 +222,381 @@ class SimulationStateStore:
             weights=self.weights,
             refresh_weather=refresh_weather,
             existing_proposals=preserved,
+            triggered_by=triggered_by,
         )
         self.simulation_tick += 1
-        self.last_run_at = datetime.now(timezone.utc).isoformat()
+        self.last_run_at = _now_iso()
         self.pipeline_duration_ms = output.pipeline_duration_ms
         self.weather = output.weather
+        self.disaster_feed = output.disaster_feed
+        self.incident_assessments = output.incident_assessments
         self.demand_assessments = output.demand_assessments
         self.routes = output.routes
         self.deliveries = output.proposals
         self.optimisation = output.optimisation
         self.agents = output.agents
         self.timeline = output.timeline
+        self.run_history.append(output.run_trace)
+        if len(self.run_history) > 30:
+            self.run_history = self.run_history[-30:]
         self.alerts = output.alerts
         self.briefing = output.briefing
+        self._persist_locked()
+
+        await self.event_bus.publish(
+            "orchestration.completed",
+            {
+                "scenario_id": self.active_scenario_id,
+                "tick": self.simulation_tick,
+                "duration_ms": self.pipeline_duration_ms,
+                "proposals_count": len(self.deliveries),
+                "triggered_by": triggered_by,
+            },
+        )
+
+    async def _ensure_unlocked(self) -> None:
+        if not self._initialized:
+            saved = self.db.load_snapshot()
+            if saved is not None and (saved.emergency_incidents or saved.communities):
+                self.active_scenario_id = saved.active_scenario_id
+                self.emergency_incidents = saved.emergency_incidents
+                self.communities = saved.communities
+                self.warehouses = saved.warehouses
+                self.vehicles = saved.vehicles
+                self.hazards = saved.hazards
+                self.deliveries = saved.deliveries
+                self.run_history = saved.run_history
+                self.audit_log = saved.audit_log
+            await self._run_orchestrator_locked(refresh_weather=False, triggered_by="lazy-init")
+            self._initialized = True
+
+    async def search_locations(self, query: str, limit: int = 5) -> GeocodeSearchResponse:
+        results, err = await self.geocoding_provider.search(query, limit=limit)
+        return GeocodeSearchResponse(query=query, results=results, error=err)
 
     async def run_simulation(
         self,
         weights: Optional[DemandWeights] = None,
         refresh_weather: bool = False,
+        triggered_by: str = "operator",
     ) -> DashboardResponse:
         async with self._lock:
+            await self._ensure_unlocked()
             if weights is not None:
                 self.weights = weights
-            await self._run_orchestrator_locked(refresh_weather=refresh_weather)
+            self._append_audit(
+                triggered_by,
+                "orchestrator.run",
+                "scenario",
+                self.active_scenario_id,
+                f"Executed 9-agent orchestrator (refresh_weather={refresh_weather}).",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=refresh_weather, triggered_by=triggered_by
+            )
+            return self._build_dashboard_locked()
+
+    async def switch_scenario(self, scenario_id: str) -> DashboardResponse:
+        async with self._lock:
+            try:
+                build_scenario(scenario_id)
+            except KeyError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Unknown scenario '{scenario_id}'.",
+                ) from exc
+            self.weather_provider.clear_cache()
+            self.routing_provider.clear_cache()
+            self._load_seed_fields(scenario_id)
+            self._append_audit(
+                "operator",
+                "scenario.switched",
+                "scenario",
+                scenario_id,
+                f"Switched operational region to scenario '{scenario_id}'.",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=False, triggered_by="scenario-switch"
+            )
             self._initialized = True
+            await self.event_bus.publish(
+                "scenario.switched",
+                {"scenario_id": scenario_id, "tick": self.simulation_tick},
+            )
             return self._build_dashboard_locked()
 
     async def reset_scenario(self) -> DashboardResponse:
         async with self._lock:
-            self.weather_client.clear_cache()
-            self.routing_client.clear_cache()
-            self._reset_fields()
-            await self._run_orchestrator_locked(refresh_weather=False)
+            target = self.active_scenario_id
+            self.weather_provider.clear_cache()
+            self.routing_provider.clear_cache()
+            self._load_seed_fields(target)
+            self._append_audit(
+                "operator",
+                "scenario.reset",
+                "scenario",
+                target,
+                f"Reset scenario '{target}' to baseline seed state.",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=False, triggered_by="scenario-reset"
+            )
             self._initialized = True
+            await self.event_bus.publish(
+                "scenario.reset",
+                {"scenario_id": target, "tick": self.simulation_tick},
+            )
             return self._build_dashboard_locked()
 
-    async def apply_scenario_update(
-        self, req: ScenarioUpdateRequest
+    async def create_incident(self, req: CreateIncidentRequest) -> DashboardResponse:
+        async with self._lock:
+            await self._ensure_unlocked()
+            inc_id = f"INC-{len(self.emergency_incidents) + 1:03d}"
+            incident = EmergencyIncident(
+                id=inc_id,
+                title=req.title.strip(),
+                incident_type=req.incident_type.strip(),
+                location_name=req.location_name.strip(),
+                region=req.region.strip() or req.location_name.strip(),
+                country=req.country.strip() or "Custom Location",
+                coordinates=req.coordinates,
+                severity_score=req.severity_score,
+                affected_population=req.affected_population,
+                notes=req.notes.strip(),
+                is_simulated=True,
+                data_source="manual-entry",
+            )
+            self.emergency_incidents.append(incident)
+
+            if req.create_initial_community:
+                comm_id = f"COMM-{len(self.communities) + 1:03d}"
+                self.communities.append(
+                    AffectedCommunity(
+                        id=comm_id,
+                        incident_id=inc_id,
+                        name=f"{req.location_name.strip()} Impact Sector",
+                        district=req.region.strip() or req.country.strip() or "Custom",
+                        coordinates=req.coordinates,
+                        population=req.affected_population,
+                        severity_score=req.severity_score,
+                        vulnerability_index=req.vulnerability_index,
+                        available_supplies=req.initial_supplies or SupplyBundle(),
+                        notes=req.notes.strip() or "Operator-created impact community.",
+                        is_simulated=True,
+                        data_source="manual-entry",
+                    )
+                )
+
+            self._append_audit(
+                "operator",
+                "incident.created",
+                "incident",
+                inc_id,
+                f"Created incident '{incident.title}' at {incident.location_name} ({incident.coordinates.lat:.4f}, {incident.coordinates.lon:.4f}).",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=True, triggered_by="incident-create"
+            )
+            await self.event_bus.publish(
+                "incident.created",
+                {
+                    "incident_id": inc_id,
+                    "title": incident.title,
+                    "location_name": incident.location_name,
+                    "severity_score": incident.severity_score,
+                },
+            )
+            return self._build_dashboard_locked()
+
+    async def update_incident(
+        self, incident_id: str, req: UpdateIncidentRequest
     ) -> DashboardResponse:
         async with self._lock:
+            await self._ensure_unlocked()
+            inc = next((i for i in self.emergency_incidents if i.id == incident_id), None)
+            if inc is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Incident '{incident_id}' not found.",
+                )
+            if req.severity_score is not None:
+                inc.severity_score = req.severity_score
+            if req.affected_population is not None:
+                inc.affected_population = req.affected_population
+            if req.status is not None:
+                inc.status = req.status
+            if req.notes is not None:
+                inc.notes = req.notes
+
+            self._append_audit(
+                "operator",
+                "incident.updated",
+                "incident",
+                incident_id,
+                f"Updated incident '{incident_id}' (severity={inc.severity_score}, status={inc.status.value}).",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=False, triggered_by="incident-update"
+            )
+            await self.event_bus.publish(
+                "incident.updated",
+                {
+                    "incident_id": incident_id,
+                    "severity_score": inc.severity_score,
+                    "status": inc.status.value,
+                },
+            )
+            return self._build_dashboard_locked()
+
+    async def create_community(self, req: CreateCommunityRequest) -> DashboardResponse:
+        async with self._lock:
+            await self._ensure_unlocked()
+            if not any(i.id == req.incident_id for i in self.emergency_incidents):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Referenced incident '{req.incident_id}' not found.",
+                )
+            comm_id = f"COMM-{len(self.communities) + 1:03d}"
+            comm = AffectedCommunity(
+                id=comm_id,
+                incident_id=req.incident_id,
+                name=req.name.strip(),
+                district=req.district.strip() or "Custom District",
+                coordinates=req.coordinates,
+                population=req.population,
+                severity_score=req.severity_score,
+                vulnerability_index=req.vulnerability_index,
+                available_supplies=req.available_supplies,
+                notes=req.notes.strip(),
+                is_simulated=True,
+                data_source="manual-entry",
+            )
+            self.communities.append(comm)
+            self._append_audit(
+                "operator",
+                "community.created",
+                "community",
+                comm_id,
+                f"Added affected community '{comm.name}' (pop {comm.population:,}) under {req.incident_id}.",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=True, triggered_by="community-create"
+            )
+            await self.event_bus.publish(
+                "incident.updated",
+                {"community_id": comm_id, "incident_id": req.incident_id},
+            )
+            return self._build_dashboard_locked()
+
+    async def create_warehouse(self, req: CreateWarehouseRequest) -> DashboardResponse:
+        async with self._lock:
+            await self._ensure_unlocked()
+            wh_id = f"WH-{len(self.warehouses) + 1:03d}"
+            wh = Warehouse(
+                id=wh_id,
+                name=req.name.strip(),
+                region=req.region.strip() or "Custom Region",
+                country=req.country.strip() or "Custom",
+                coordinates=req.coordinates,
+                initial_stock=req.initial_stock.model_copy(deep=True),
+                available_stock=req.initial_stock.model_copy(deep=True),
+                is_simulated=True,
+                data_source="manual-entry",
+            )
+            self.warehouses.append(wh)
+            self._append_audit(
+                "operator",
+                "warehouse.created",
+                "warehouse",
+                wh_id,
+                f"Added warehouse '{wh.name}' at {wh.coordinates.lat:.4f}, {wh.coordinates.lon:.4f}.",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=False, triggered_by="warehouse-create"
+            )
+            await self.event_bus.publish(
+                "inventory.updated",
+                {"warehouse_id": wh_id, "action": "created"},
+            )
+            return self._build_dashboard_locked()
+
+    async def update_warehouse_stock(
+        self, warehouse_id: str, req: UpdateWarehouseStockRequest
+    ) -> DashboardResponse:
+        async with self._lock:
+            await self._ensure_unlocked()
+            wh = next((w for w in self.warehouses if w.id == warehouse_id), None)
+            if wh is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Warehouse '{warehouse_id}' not found.",
+                )
+            wh.available_stock = SupplyBundle(
+                water_liters=req.water_liters,
+                food_packs=req.food_packs,
+                medical_kits=req.medical_kits,
+            )
+            self._append_audit(
+                "operator",
+                "inventory.updated",
+                "warehouse",
+                warehouse_id,
+                f"Updated available stock at {warehouse_id}: {req.water_liters}L water, {req.food_packs} food, {req.medical_kits} med.",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=False, triggered_by="inventory-update"
+            )
+            await self.event_bus.publish(
+                "inventory.updated",
+                {
+                    "warehouse_id": warehouse_id,
+                    "available_stock": wh.available_stock.model_dump(),
+                },
+            )
+            return self._build_dashboard_locked()
+
+    async def create_vehicle(self, req: CreateVehicleRequest) -> DashboardResponse:
+        async with self._lock:
+            await self._ensure_unlocked()
+            wh = next((w for w in self.warehouses if w.id == req.home_warehouse_id), None)
+            if wh is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Home warehouse '{req.home_warehouse_id}' not found.",
+                )
+            veh_id = f"VEH-{len(self.vehicles) + 1:03d}"
+            veh = Vehicle(
+                id=veh_id,
+                callsign=req.callsign.strip(),
+                vehicle_type=req.vehicle_type.strip(),
+                driver_name=req.driver_name.strip(),
+                home_warehouse_id=wh.id,
+                coordinates=Coordinates(lat=wh.coordinates.lat, lon=wh.coordinates.lon),
+                capacity_kg=req.capacity_kg,
+                status=VehicleStatus.AVAILABLE,
+                is_simulated=True,
+                tracking_mode="depot-standby",
+            )
+            self.vehicles.append(veh)
+            self._append_audit(
+                "operator",
+                "fleet.vehicle_registered",
+                "vehicle",
+                veh_id,
+                f"Registered vehicle '{veh.callsign}' ({veh.capacity_kg:.0f} kg) at {wh.id}.",
+            )
+            await self._run_orchestrator_locked(
+                refresh_weather=False, triggered_by="vehicle-create"
+            )
+            await self.event_bus.publish(
+                "fleet.updated",
+                {"vehicle_id": veh_id, "action": "registered"},
+            )
+            return self._build_dashboard_locked()
+
+    async def apply_scenario_update(self, req: ScenarioUpdateRequest) -> DashboardResponse:
+        async with self._lock:
+            await self._ensure_unlocked()
             if req.action == "toggle_road_closure":
                 hz = next((h for h in self.hazards if h.id == req.target_id), None)
                 if hz is None:
@@ -157,6 +605,13 @@ class SimulationStateStore:
                         detail=f"Hazard zone '{req.target_id}' not found.",
                     )
                 hz.active = (not hz.active) if req.active is None else req.active
+                self._append_audit(
+                    "operator",
+                    "hazard.toggled",
+                    "hazard",
+                    hz.id,
+                    f"Set road closure '{hz.name}' active={hz.active}.",
+                )
 
             elif req.action == "add_road_closure":
                 if req.coordinates is None or not req.name:
@@ -174,9 +629,17 @@ class SimulationStateStore:
                         radius_km=req.radius_km or 1.2,
                         active=True,
                         description=req.reason
-                        or "Operator-simulated road closure during flood response.",
+                        or "Operator-simulated road closure during response.",
                         is_simulated=True,
+                        data_source="manual-entry",
                     )
+                )
+                self._append_audit(
+                    "operator",
+                    "hazard.added",
+                    "hazard",
+                    new_id,
+                    f"Added road closure '{req.name}' ({req.radius_km or 1.2} km).",
                 )
 
             elif req.action == "toggle_vehicle_breakdown":
@@ -189,8 +652,14 @@ class SimulationStateStore:
                 if veh.status == VehicleStatus.UNAVAILABLE:
                     veh.status = VehicleStatus.AVAILABLE
                     veh.breakdown_reason = None
+                    self._append_audit(
+                        "operator",
+                        "fleet.restored",
+                        "vehicle",
+                        veh.id,
+                        f"Restored vehicle '{veh.callsign}' to AVAILABLE pool.",
+                    )
                 else:
-                    # If the vehicle has an APPROVED (not yet dispatched) delivery, release its reservation
                     if veh.assigned_delivery_id:
                         linked = next(
                             (d for d in self.deliveries if d.id == veh.assigned_delivery_id),
@@ -214,21 +683,26 @@ class SimulationStateStore:
                                         field,
                                         getattr(wh.available_stock, field) + qty,
                                     )
-                            self.deliveries = [
-                                d for d in self.deliveries if d.id != linked.id
-                            ]
+                            self.deliveries = [d for d in self.deliveries if d.id != linked.id]
                         elif linked and linked.status in (
                             DeliveryStatus.DISPATCHED,
                             DeliveryStatus.IN_TRANSIT,
                         ):
                             raise HTTPException(
                                 status_code=status.HTTP_409_CONFLICT,
-                                detail=f"Vehicle {veh.id} is currently {linked.status.value}; complete delivery before taking offline.",
+                                detail=f"Vehicle {veh.id} is currently {linked.status.value}; resolve delivery before taking offline.",
                             )
                     veh.status = VehicleStatus.UNAVAILABLE
                     veh.assigned_delivery_id = None
                     veh.breakdown_reason = (
                         req.reason or "Simulated mechanical breakdown / axle failure"
+                    )
+                    self._append_audit(
+                        "operator",
+                        "fleet.breakdown",
+                        "vehicle",
+                        veh.id,
+                        f"Marked vehicle '{veh.callsign}' UNAVAILABLE: {veh.breakdown_reason}.",
                     )
 
             elif req.action == "update_weights":
@@ -238,18 +712,31 @@ class SimulationStateStore:
                         detail="update_weights requires 'weights' payload.",
                     )
                 self.weights = req.weights
-
+                self._append_audit(
+                    "operator",
+                    "demand.weights_updated",
+                    "weights",
+                    "global",
+                    f"Updated priority scoring weights: {req.weights.model_dump()}.",
+                )
             else:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Unsupported scenario action '{req.action}'.",
                 )
 
-            await self._run_orchestrator_locked(refresh_weather=False)
-            self._initialized = True
+            await self._run_orchestrator_locked(
+                refresh_weather=False, triggered_by=f"scenario:{req.action}"
+            )
+            await self.event_bus.publish(
+                "routes.recalculated",
+                {"action": req.action, "target_id": req.target_id},
+            )
             return self._build_dashboard_locked()
 
-    async def approve_delivery(self, delivery_id: str) -> DeliveryProposal:
+    async def approve_delivery(
+        self, delivery_id: str, actor: str = "dispatcher", note: Optional[str] = None
+    ) -> DeliveryProposal:
         async with self._lock:
             await self._ensure_unlocked()
             prop = next((d for d in self.deliveries if d.id == delivery_id), None)
@@ -280,7 +767,6 @@ class SimulationStateStore:
                     detail=f"Vehicle '{veh.id}' is not available (status: {veh.status.value}).",
                 )
 
-            # Verify sufficient available stock before mutating
             for field in ("water_liters", "food_packs", "medical_kits"):
                 needed = getattr(prop.supplies, field)
                 avail = getattr(wh.available_stock, field)
@@ -293,7 +779,6 @@ class SimulationStateStore:
                         ),
                     )
 
-            # Atomic stock reservation & vehicle lock
             for field in ("water_liters", "food_packs", "medical_kits"):
                 needed = getattr(prop.supplies, field)
                 setattr(wh.available_stock, field, getattr(wh.available_stock, field) - needed)
@@ -301,12 +786,82 @@ class SimulationStateStore:
 
             veh.status = VehicleStatus.ASSIGNED
             veh.assigned_delivery_id = prop.id
+            now = _now_iso()
             prop.status = DeliveryStatus.APPROVED
-            prop.updated_at = datetime.now(timezone.utc).isoformat()
+            prop.updated_at = now
+            prop.milestones.append(
+                DeliveryMilestone(
+                    status=DeliveryStatus.APPROVED,
+                    timestamp=now,
+                    note=note
+                    or "Human operator approved proposal; stock reserved & vehicle assigned.",
+                    actor=actor,
+                )
+            )
+            self._append_audit(
+                actor,
+                "delivery.approved",
+                "delivery",
+                prop.id,
+                f"Approved {prop.id} ({prop.source_warehouse_id} -> {prop.destination_community_id}, vehicle {prop.vehicle_id}).",
+            )
+            self._persist_locked()
+            await self.event_bus.publish(
+                "delivery.approved",
+                {"delivery_id": prop.id, "vehicle_id": veh.id, "warehouse_id": wh.id},
+            )
+            return prop.model_copy(deep=True)
+
+    async def reject_delivery(
+        self, delivery_id: str, actor: str = "dispatcher", reason: Optional[str] = None
+    ) -> DeliveryProposal:
+        async with self._lock:
+            await self._ensure_unlocked()
+            prop = next((d for d in self.deliveries if d.id == delivery_id), None)
+            if prop is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Delivery proposal '{delivery_id}' not found.",
+                )
+            if prop.status != DeliveryStatus.PENDING_APPROVAL:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Delivery '{delivery_id}' cannot be rejected from status '{prop.status.value}'."
+                    ),
+                )
+            now = _now_iso()
+            prop.status = DeliveryStatus.REJECTED
+            prop.rejection_reason = reason or "Rejected by human dispatcher."
+            prop.updated_at = now
+            prop.milestones.append(
+                DeliveryMilestone(
+                    status=DeliveryStatus.REJECTED,
+                    timestamp=now,
+                    note=prop.rejection_reason,
+                    actor=actor,
+                )
+            )
+            self._append_audit(
+                actor,
+                "delivery.rejected",
+                "delivery",
+                prop.id,
+                f"Rejected {prop.id}: {prop.rejection_reason}",
+            )
+            self._persist_locked()
+            await self.event_bus.publish(
+                "delivery.rejected",
+                {"delivery_id": prop.id, "reason": prop.rejection_reason},
+            )
             return prop.model_copy(deep=True)
 
     async def update_delivery_status(
-        self, delivery_id: str, target_status: DeliveryStatus
+        self,
+        delivery_id: str,
+        target_status: DeliveryStatus,
+        actor: str = "dispatcher",
+        note: Optional[str] = None,
     ) -> DeliveryProposal:
         async with self._lock:
             await self._ensure_unlocked()
@@ -354,11 +909,12 @@ class SimulationStateStore:
             elif target_status == DeliveryStatus.IN_TRANSIT:
                 if veh and comm:
                     veh.status = VehicleStatus.EN_ROUTE
-                    # Move vehicle marker midway along corridor
-                    veh.coordinates = Coordinates(
-                        lat=round((veh.coordinates.lat + comm.coordinates.lat) / 2.0, 5),
-                        lon=round((veh.coordinates.lon + comm.coordinates.lon) / 2.0, 5),
-                    )
+                    if veh.is_simulated:
+                        veh.tracking_mode = "simulated-position"
+                        veh.coordinates = Coordinates(
+                            lat=round((veh.coordinates.lat + comm.coordinates.lat) / 2.0, 5),
+                            lon=round((veh.coordinates.lon + comm.coordinates.lon) / 2.0, 5),
+                        )
 
             elif target_status == DeliveryStatus.DELIVERED:
                 if comm:
@@ -372,75 +928,124 @@ class SimulationStateStore:
                 if veh and wh:
                     veh.status = VehicleStatus.AVAILABLE
                     veh.assigned_delivery_id = None
-                    veh.coordinates = Coordinates(
-                        lat=wh.coordinates.lat, lon=wh.coordinates.lon
-                    )
+                    veh.tracking_mode = "depot-standby"
+                    veh.coordinates = Coordinates(lat=wh.coordinates.lat, lon=wh.coordinates.lon)
 
+            elif target_status == DeliveryStatus.FAILED:
+                if prop.status == DeliveryStatus.APPROVED and wh:
+                    for field in ("water_liters", "food_packs", "medical_kits"):
+                        qty = getattr(prop.supplies, field)
+                        setattr(
+                            wh.reserved_stock,
+                            field,
+                            max(0, getattr(wh.reserved_stock, field) - qty),
+                        )
+                        setattr(
+                            wh.available_stock,
+                            field,
+                            getattr(wh.available_stock, field) + qty,
+                        )
+                if veh and wh:
+                    veh.status = VehicleStatus.AVAILABLE
+                    veh.assigned_delivery_id = None
+                    veh.tracking_mode = "depot-standby"
+                    veh.coordinates = Coordinates(lat=wh.coordinates.lat, lon=wh.coordinates.lon)
+                prop.failure_reason = note or "Delivery marked failed during execution."
+
+            now = _now_iso()
             prop.status = target_status
-            prop.updated_at = datetime.now(timezone.utc).isoformat()
+            prop.updated_at = now
+            prop.milestones.append(
+                DeliveryMilestone(
+                    status=target_status,
+                    timestamp=now,
+                    note=note or f"Delivery progressed to {target_status.value}.",
+                    actor=actor,
+                )
+            )
+            self._append_audit(
+                actor,
+                f"delivery.{target_status.value.lower()}",
+                "delivery",
+                prop.id,
+                f"Transitioned {prop.id} to {target_status.value}.",
+            )
+            self._persist_locked()
+            await self.event_bus.publish(
+                "delivery.status_changed",
+                {"delivery_id": prop.id, "status": target_status.value},
+            )
             return prop.model_copy(deep=True)
-
-    async def _ensure_unlocked(self) -> None:
-        if not self._initialized:
-            await self._run_orchestrator_locked(refresh_weather=False)
-            self._initialized = True
 
     def _build_dashboard_locked(self) -> DashboardResponse:
         assert self.optimisation is not None
         assert self.briefing is not None
 
+        scenarios = list_scenarios()
+        active_meta = next((s for s in scenarios if s.id == self.active_scenario_id), scenarios[0])
+
         total_pop = sum(c.population for c in self.communities)
-        avail_vehicles = sum(
-            1 for v in self.vehicles if v.status == VehicleStatus.AVAILABLE
-        )
-        total_vehicles = len(self.vehicles)
-        delivered_count = sum(
-            1 for d in self.deliveries if d.status == DeliveryStatus.DELIVERED
-        )
+        avail_vehicles = sum(1 for v in self.vehicles if v.status == VehicleStatus.AVAILABLE)
+        delivered_count = sum(1 for d in self.deliveries if d.status == DeliveryStatus.DELIVERED)
+        active_or_pending = [d for d in self.deliveries if d.status != DeliveryStatus.REJECTED]
         completion_pct = (
-            round((delivered_count / len(self.deliveries) * 100.0), 1)
-            if self.deliveries
+            round((delivered_count / len(active_or_pending) * 100.0), 1)
+            if active_or_pending
             else 0.0
         )
         total_water_deficit = sum(a.net_deficit.water_liters for a in self.demand_assessments)
         total_med_deficit = sum(a.net_deficit.medical_kits for a in self.demand_assessments)
 
-        kpis = {
-            "active_incidents": len(self.communities),
-            "affected_population": total_pop,
-            "critical_shortages_units": total_water_deficit + total_med_deficit,
-            "available_vehicles": avail_vehicles,
-            "total_vehicles": total_vehicles,
-            "delivery_completion_pct": completion_pct,
-            "delivered_count": delivered_count,
-            "total_proposals": len(self.deliveries),
-            "active_road_closures": sum(1 for h in self.hazards if h.active),
-        }
+        kpis = DashboardKPIs(
+            active_incidents=len(self.emergency_incidents),
+            total_communities=len(self.communities),
+            affected_population=total_pop,
+            critical_shortages_units=total_water_deficit + total_med_deficit,
+            available_vehicles=avail_vehicles,
+            total_vehicles=len(self.vehicles),
+            delivery_completion_pct=completion_pct,
+            delivered_count=delivered_count,
+            total_proposals=len(active_or_pending),
+            active_road_closures=sum(1 for h in self.hazards if h.active),
+        )
+
+        persistence_msg = (
+            "SQLite local persistence enabled (note: Cloud Run container disk is ephemeral across restarts unless DATABASE_URL targets managed PostgreSQL)."
+            if self.db.backend_label == "sqlite-persistent-local"
+            else "Connected to external managed PostgreSQL database."
+        )
 
         return DashboardResponse(
+            active_scenario_id=self.active_scenario_id,
+            active_scenario_name=active_meta.name,
+            available_scenarios=scenarios,
             simulation_tick=self.simulation_tick,
             last_run_at=self.last_run_at,
             pipeline_duration_ms=self.pipeline_duration_ms,
-            persistence_notice=(
-                "Demo state uses single-instance in-memory storage (ephemeral on Cloud Run restart; resettable anytime)."
-            ),
+            database_backend=self.db.backend_label,
+            persistence_notice=persistence_msg,
             prototype_notice=(
-                "PROTOTYPE ONLY: Simulated disaster logistics requiring human authorisation and independent safety verification."
+                "SYSTEM ADVISORY: Scenario data and simulated positions require human authorisation and field safety verification before real-world dispatch."
             ),
             kpis=kpis,
+            emergency_incidents=self.emergency_incidents,
+            incident_assessments=self.incident_assessments,
             incidents=self.communities,
             demand_assessments=self.demand_assessments,
             warehouses=self.warehouses,
             vehicles=self.vehicles,
             hazards=self.hazards,
             weather=self.weather,
+            disaster_feed=self.disaster_feed,
             routes=self.routes,
             deliveries=self.deliveries,
             optimisation=self.optimisation,
             agents=self.agents,
             timeline=self.timeline,
+            run_history=list(reversed(self.run_history)),
             alerts=self.alerts,
             briefing=self.briefing,
+            audit_log=list(reversed(self.audit_log)),
             weights=self.weights,
         )
 
@@ -453,6 +1058,8 @@ class SimulationStateStore:
         await self.ensure_initialized()
         async with self._lock:
             return IncidentsResponse(
+                emergency_incidents=self.emergency_incidents,
+                incident_assessments=self.incident_assessments,
                 incidents=self.communities,
                 assessments=self.demand_assessments,
                 weights=self.weights,
@@ -497,7 +1104,9 @@ class SimulationStateStore:
         async with self._lock:
             avail = [v for v in self.vehicles if v.status == VehicleStatus.AVAILABLE]
             assigned = [
-                v for v in self.vehicles if v.status in (VehicleStatus.ASSIGNED, VehicleStatus.EN_ROUTE)
+                v
+                for v in self.vehicles
+                if v.status in (VehicleStatus.ASSIGNED, VehicleStatus.EN_ROUTE)
             ]
             unavail = [v for v in self.vehicles if v.status == VehicleStatus.UNAVAILABLE]
             return FleetResponse(
@@ -516,6 +1125,7 @@ class SimulationStateStore:
                 pipeline_duration_ms=self.pipeline_duration_ms,
                 agents=self.agents,
                 timeline=self.timeline,
+                run_history=list(reversed(self.run_history)),
                 briefing=self.briefing,
             )
 
@@ -523,10 +1133,15 @@ class SimulationStateStore:
         await self.ensure_initialized()
         async with self._lock:
             if refresh:
-                _, _, wx = await self.orchestrator.weather_agent.run(
-                    self.communities, force_refresh=True
+                _, _, _, _, _, _, wx_payload = await self.orchestrator.weather_agent.run(
+                    self.emergency_incidents, self.communities, force_refresh=True
                 )
-                self.weather = wx
+                self.weather = wx_payload[0]
+                self.disaster_feed = wx_payload[1]
+                await self.event_bus.publish(
+                    "weather.updated",
+                    {"count": len(self.weather), "feed_connected": self.disaster_feed.connected},
+                )
             return WeatherResponse(
                 observations=self.weather,
                 cached_ttl_seconds=self.settings.weather_cache_ttl_seconds,
@@ -545,3 +1160,6 @@ class SimulationStateStore:
         await self.ensure_initialized()
         async with self._lock:
             return RoutesResponse(routes=self.routes, hazards=self.hazards)
+
+    async def get_events_history(self) -> EventsHistoryResponse:
+        return EventsHistoryResponse(events=self.event_bus.get_history())

@@ -1,4 +1,4 @@
-"""Agent 3: Inventory Intelligence for multi-warehouse stock validation and shortage tracking."""
+"""Agent 4: Inventory Intelligence for multi-warehouse stock validation and shortage tracking."""
 
 from typing import Any, Dict, List, Tuple
 
@@ -6,7 +6,7 @@ from backend.app.models.domain import CommunityDemandAssessment, SupplyBundle, W
 
 
 class InventoryIntelligenceAgent:
-    agent_id = "AGT-03"
+    agent_id = "AGT-04"
     agent_name = "Inventory Intelligence"
     stage_code = "STG-04"
     responsibility = (
@@ -18,10 +18,9 @@ class InventoryIntelligenceAgent:
         self,
         warehouses: List[Warehouse],
         assessments: List[CommunityDemandAssessment],
-    ) -> Tuple[Dict[str, Any], float, str, str, List[str], Dict[str, Any]]:
+    ) -> Tuple[Dict[str, Any], float, str, str, List[str], List[str], Dict[str, Any]]:
         warnings: List[str] = []
 
-        # Verify zero negative stock invariant before aggregating
         for wh in warehouses:
             for field in ("water_liters", "food_packs", "medical_kits"):
                 if getattr(wh.available_stock, field) < 0:
@@ -62,7 +61,7 @@ class InventoryIntelligenceAgent:
             )
 
         explanation = (
-            f"Verified {len(warehouses)} depots. Available stock: {agg_avail.water_liters:,} L water, "
+            f"Verified {len(warehouses)} depot(s). Available stock: {agg_avail.water_liters:,} L water, "
             f"{agg_avail.food_packs:,} food packs, {agg_avail.medical_kits:,} medical kits "
             f"(reserved: {agg_res.total_units():,}, dispatched: {agg_disp.total_units():,})."
         )
@@ -79,4 +78,12 @@ class InventoryIntelligenceAgent:
             "dispatched": agg_disp,
             "shortage": shortage,
         }
-        return outputs, 1.0, "deterministic-inventory-ledger", explanation, warnings, payload
+        return (
+            outputs,
+            1.0,
+            "deterministic-inventory-ledger",
+            explanation,
+            warnings,
+            ["warehouse-ledger"],
+            payload,
+        )

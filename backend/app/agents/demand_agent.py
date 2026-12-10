@@ -1,11 +1,12 @@
-"""Agent 2: Demand Assessment with transparent priority scoring and deficit calculation."""
+"""Agent 3: Demand Forecasting calculating community supply needs and priority scores."""
 
 from typing import Any, Dict, List, Tuple
 
 from backend.app.models.domain import (
+    AffectedCommunity,
     CommunityDemandAssessment,
-    CommunityIncident,
     DemandWeights,
+    IncidentExposureAssessment,
     SeverityTier,
     SupplyBundle,
 )
@@ -21,18 +22,29 @@ def _priority_tier(score: float) -> SeverityTier:
     return SeverityTier.LOW
 
 
-class DemandAssessmentAgent:
-    agent_id = "AGT-02"
-    agent_name = "Demand Assessment"
+class DemandForecastingAgent:
+    agent_id = "AGT-03"
+    agent_name = "Demand Forecasting"
     stage_code = "STG-03"
     responsibility = (
-        "Compute community water, food, and medical kit requirements and transparent "
-        "priority scores using configurable weights for severity, vulnerability, population, and deficit."
+        "Forecast community drinking water, food ration, and medical kit requirements and compute "
+        "transparent priority rankings across competing incidents using configurable weights."
     )
 
     async def run(
-        self, communities: List[CommunityIncident], weights: DemandWeights
-    ) -> Tuple[Dict[str, Any], float, str, str, List[str], List[CommunityDemandAssessment]]:
+        self,
+        communities: List[AffectedCommunity],
+        incident_assessments: List[IncidentExposureAssessment],
+        weights: DemandWeights,
+    ) -> Tuple[
+        Dict[str, Any],
+        float,
+        str,
+        str,
+        List[str],
+        List[str],
+        List[CommunityDemandAssessment],
+    ]:
         if not communities:
             return (
                 {"communities_assessed": 0, "total_population": 0},
@@ -40,9 +52,11 @@ class DemandAssessmentAgent:
                 "deterministic-demand-model",
                 "Zero communities in intake; total demand is empty.",
                 [],
+                ["community-registry"],
                 [],
             )
 
+        inc_map = {a.incident_id: a for a in incident_assessments}
         max_pop = max((c.population for c in communities), default=1) or 1
         weight_sum = (
             weights.severity_weight
@@ -53,10 +67,15 @@ class DemandAssessmentAgent:
 
         assessments: List[CommunityDemandAssessment] = []
         for comm in communities:
-            # Transparent per-capita relief demand calibrated to incident severity
-            water_per_person = 2.2 + comm.severity_score * 0.9
-            food_per_person = 0.75 + comm.severity_score * 0.28
-            med_per_person = 0.025 + comm.severity_score * 0.028
+            inc_assess = inc_map.get(comm.incident_id)
+            effective_sev = (
+                max(comm.severity_score, inc_assess.adjusted_severity)
+                if inc_assess
+                else comm.severity_score
+            )
+            water_per_person = 2.2 + effective_sev * 0.9
+            food_per_person = 0.75 + effective_sev * 0.28
+            med_per_person = 0.025 + effective_sev * 0.028
 
             gross = SupplyBundle(
                 water_liters=int(round(comm.population * water_per_person)),
@@ -69,15 +88,18 @@ class DemandAssessmentAgent:
                 medical_kits=max(0, gross.medical_kits - comm.available_supplies.medical_kits),
             )
 
-            # Deficit ratio across the 3 categories (0..1)
-            water_def_ratio = net.water_liters / gross.water_liters if gross.water_liters > 0 else 0.0
+            water_def_ratio = (
+                net.water_liters / gross.water_liters if gross.water_liters > 0 else 0.0
+            )
             food_def_ratio = net.food_packs / gross.food_packs if gross.food_packs > 0 else 0.0
             med_def_ratio = net.medical_kits / gross.medical_kits if gross.medical_kits > 0 else 0.0
-            deficit_ratio = (med_def_ratio * 0.45) + (water_def_ratio * 0.35) + (food_def_ratio * 0.20)
+            deficit_ratio = (
+                (med_def_ratio * 0.45) + (water_def_ratio * 0.35) + (food_def_ratio * 0.20)
+            )
             pop_norm = comm.population / max_pop if max_pop > 0 else 0.0
 
             raw_score = (
-                weights.severity_weight * comm.severity_score
+                weights.severity_weight * effective_sev
                 + weights.vulnerability_weight * comm.vulnerability_index
                 + weights.population_weight * pop_norm
                 + weights.deficit_weight * deficit_ratio
@@ -87,18 +109,19 @@ class DemandAssessmentAgent:
 
             explanation = (
                 f"Score {priority_score}/100 ({tier.value}): "
-                f"severity {comm.severity_score:.2f} (w={weights.severity_weight:.2f}), "
+                f"effective severity {effective_sev:.2f} (w={weights.severity_weight:.2f}), "
                 f"vulnerability {comm.vulnerability_index:.2f} (w={weights.vulnerability_weight:.2f}), "
                 f"pop {comm.population:,} [norm {pop_norm:.2f}, w={weights.population_weight:.2f}], "
-                f"weighted deficit ratio {deficit_ratio:.2f} (w={weights.deficit_weight:.2f})."
+                f"deficit ratio {deficit_ratio:.2f} (w={weights.deficit_weight:.2f})."
             )
 
             assessments.append(
                 CommunityDemandAssessment(
                     community_id=comm.id,
+                    incident_id=comm.incident_id,
                     community_name=comm.name,
                     population=comm.population,
-                    severity_score=comm.severity_score,
+                    severity_score=effective_sev,
                     vulnerability_index=comm.vulnerability_index,
                     priority_score=priority_score,
                     priority_tier=tier,
@@ -116,7 +139,7 @@ class DemandAssessmentAgent:
         top = assessments[0]
 
         summary_expl = (
-            f"Ranked {len(assessments)} communities. Top priority: {top.community_name} "
+            f"Forecasted {len(assessments)} communities. Top priority: {top.community_name} "
             f"({top.priority_score}/100, {top.priority_tier.value}). "
             f"Aggregate net deficit: {total_water:,} L water, {total_food:,} food packs, {total_med:,} medical kits."
         )
@@ -130,4 +153,12 @@ class DemandAssessmentAgent:
                 "medical_kits": total_med,
             },
         }
-        return outputs, 0.96, "deterministic-demand-model", summary_expl, [], assessments
+        return (
+            outputs,
+            0.96,
+            "deterministic-demand-model",
+            summary_expl,
+            [],
+            ["community-registry", "emergency-assessments"],
+            assessments,
+        )

@@ -24,6 +24,12 @@ frontend/.vite/
 *.pem
 *.key
 
+# Database & Generated Data
+*.db
+*.db-shm
+*.db-wal
+ripple_rescue.db*
+
 # IDE & OS
 .DS_Store
 .vscode/

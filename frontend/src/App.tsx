@@ -2,18 +2,27 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CloudRain,
+  Globe,
   LayoutDashboard,
   Menu,
   Network,
   Package,
   Play,
+  Radio,
   RotateCcw,
   Route,
   Truck,
   X,
 } from "lucide-react";
 import { apiClient } from "./api/client";
-import type { DashboardResponse, DeliveryStatus, DemandWeights } from "./types/api";
+import { useRealtimeEvents } from "./hooks/useRealtimeEvents";
+import type {
+  DashboardResponse,
+  DeliveryStatus,
+  DemandWeights,
+  IncidentLifecycleStatus,
+  SupplyBundle,
+} from "./types/api";
 import { CommandCentreScreen } from "./screens/CommandCentreScreen";
 import { LiveIncidentsScreen } from "./screens/LiveIncidentsScreen";
 import { ResourceInventoryScreen } from "./screens/ResourceInventoryScreen";
@@ -21,13 +30,7 @@ import { FleetOperationsScreen } from "./screens/FleetOperationsScreen";
 import { DeliveryPlanningScreen } from "./screens/DeliveryPlanningScreen";
 import { AgentNetworkScreen } from "./screens/AgentNetworkScreen";
 
-type ScreenId =
-  | "command"
-  | "incidents"
-  | "inventory"
-  | "fleet"
-  | "deliveries"
-  | "agents";
+type ScreenId = "command" | "incidents" | "inventory" | "fleet" | "deliveries" | "agents";
 
 const NAV_ITEMS: { id: ScreenId; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "command", label: "Command Centre", icon: LayoutDashboard },
@@ -48,11 +51,10 @@ export function App() {
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
     try {
       const data = await apiClient.getDashboard();
       setDashboard(data);
+      setErrorMsg(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to load operational state.");
     } finally {
@@ -64,11 +66,13 @@ export function App() {
     void loadDashboard();
   }, [loadDashboard]);
 
-  const runAction = async (
-    actionKey: string,
-    notice: string,
-    fn: () => Promise<unknown>
-  ) => {
+  const { connectionState, recentEvents, liveAgentBanner } = useRealtimeEvents(
+    useCallback(() => {
+      void loadDashboard();
+    }, [loadDashboard])
+  );
+
+  const runAction = async (actionKey: string, notice: string, fn: () => Promise<unknown>) => {
     setBusyAction(actionKey);
     setErrorMsg(null);
     try {
@@ -81,20 +85,26 @@ export function App() {
     }
   };
 
+  const handleSwitchScenario = (scenarioId: string) =>
+    void runAction("switch", `Switched operational region to ${scenarioId}.`, async () => {
+      const next = await apiClient.switchScenario(scenarioId);
+      setDashboard(next);
+    });
+
   const handleRunSimulation = () =>
-    void runAction("simulate", "Orchestrator pipeline recalculated.", async () => {
+    void runAction("simulate", "9-agent orchestrator pipeline completed.", async () => {
       const next = await apiClient.runSimulation({ refresh_weather: false });
       setDashboard(next);
     });
 
   const handleRefreshWeather = () =>
-    void runAction("weather", "Weather observations refreshed.", async () => {
+    void runAction("weather", "Weather and disaster feeds refreshed.", async () => {
       const next = await apiClient.runSimulation({ refresh_weather: true });
       setDashboard(next);
     });
 
   const handleResetScenario = () =>
-    void runAction("reset", "Scenario reset to Vijayawada-Krishna baseline.", async () => {
+    void runAction("reset", "Scenario reset to regional baseline.", async () => {
       const next = await apiClient.resetScenario();
       setDashboard(next);
     });
@@ -102,6 +112,13 @@ export function App() {
   const handleApproveDelivery = (id: string) =>
     void runAction(`approve-${id}`, `Approved ${id} and reserved stock & vehicle.`, async () => {
       await apiClient.approveDelivery(id);
+      const next = await apiClient.getDashboard();
+      setDashboard(next);
+    });
+
+  const handleRejectDelivery = (id: string, reason?: string) =>
+    void runAction(`reject-${id}`, `Rejected proposal ${id}.`, async () => {
+      await apiClient.rejectDelivery(id, reason);
       const next = await apiClient.getDashboard();
       setDashboard(next);
     });
@@ -114,16 +131,24 @@ export function App() {
     });
 
   const handleToggleBreakdown = (vehicleId: string) =>
-    void runAction(`veh-${vehicleId}`, `Toggled availability for ${vehicleId} and recalculated.`, async () => {
-      const next = await apiClient.toggleVehicleBreakdown(vehicleId);
-      setDashboard(next);
-    });
+    void runAction(
+      `veh-${vehicleId}`,
+      `Toggled availability for ${vehicleId} and recalculated.`,
+      async () => {
+        const next = await apiClient.toggleVehicleBreakdown(vehicleId);
+        setDashboard(next);
+      }
+    );
 
   const handleToggleClosure = (hazardId: string) =>
-    void runAction(`hz-${hazardId}`, `Updated road closure ${hazardId} and re-evaluated routes.`, async () => {
-      const next = await apiClient.toggleRoadClosure(hazardId);
-      setDashboard(next);
-    });
+    void runAction(
+      `hz-${hazardId}`,
+      `Updated road closure ${hazardId} and re-evaluated routes.`,
+      async () => {
+        const next = await apiClient.toggleRoadClosure(hazardId);
+        setDashboard(next);
+      }
+    );
 
   const handleAddClosure = (
     name: string,
@@ -138,8 +163,85 @@ export function App() {
     });
 
   const handleUpdateWeights = (weights: DemandWeights) =>
-    void runAction("weights", "Updated Demand Agent scoring weights and recalculated.", async () => {
-      const next = await apiClient.updateWeights(weights);
+    void runAction(
+      "weights",
+      "Updated Demand Agent scoring weights and recalculated.",
+      async () => {
+        const next = await apiClient.updateWeights(weights);
+        setDashboard(next);
+      }
+    );
+
+  const handleCreateIncident = (payload: {
+    title: string;
+    incident_type: string;
+    location_name: string;
+    region: string;
+    country: string;
+    coordinates: { lat: number; lon: number };
+    severity_score: number;
+    affected_population: number;
+    notes: string;
+  }) =>
+    void runAction(
+      "create-inc",
+      `Created incident '${payload.title}' and ran pipeline.`,
+      async () => {
+        const next = await apiClient.createIncident(payload);
+        setDashboard(next);
+      }
+    );
+
+  const handleUpdateIncident = (
+    id: string,
+    payload: { severity_score?: number; status?: IncidentLifecycleStatus }
+  ) =>
+    void runAction(`upd-${id}`, `Updated incident ${id} and recalculated.`, async () => {
+      const next = await apiClient.updateIncident(id, payload);
+      setDashboard(next);
+    });
+
+  const handleCreateCommunity = (payload: {
+    incident_id: string;
+    name: string;
+    district: string;
+    coordinates: { lat: number; lon: number };
+    population: number;
+    severity_score: number;
+    vulnerability_index: number;
+  }) =>
+    void runAction("create-comm", `Added community '${payload.name}'.`, async () => {
+      const next = await apiClient.createCommunity(payload);
+      setDashboard(next);
+    });
+
+  const handleCreateWarehouse = (payload: {
+    name: string;
+    region: string;
+    country: string;
+    coordinates: { lat: number; lon: number };
+    initial_stock: SupplyBundle;
+  }) =>
+    void runAction("create-wh", `Registered warehouse '${payload.name}'.`, async () => {
+      const next = await apiClient.createWarehouse(payload);
+      setDashboard(next);
+    });
+
+  const handleUpdateWarehouseStock = (warehouseId: string, stock: SupplyBundle) =>
+    void runAction(`stock-${warehouseId}`, `Updated inventory at ${warehouseId}.`, async () => {
+      const next = await apiClient.updateWarehouseStock(warehouseId, stock);
+      setDashboard(next);
+    });
+
+  const handleCreateVehicle = (payload: {
+    callsign: string;
+    vehicle_type: string;
+    driver_name: string;
+    home_warehouse_id: string;
+    capacity_kg: number;
+  }) =>
+    void runAction("create-veh", `Registered vehicle '${payload.callsign}'.`, async () => {
+      const next = await apiClient.createVehicle(payload);
       setDashboard(next);
     });
 
@@ -164,11 +266,9 @@ export function App() {
               RR
             </div>
             <div>
-              <div className="text-sm font-bold tracking-tight text-[#E2E8F0]">
-                Ripple-Rescue
-              </div>
+              <div className="text-sm font-bold tracking-tight text-[#E2E8F0]">Ripple-Rescue</div>
               <div className="text-[10px] font-mono text-[#94A3B8] uppercase">
-                VIJAYAWADA FLOOD SIM
+                MULTI-REGION LOGISTICS
               </div>
             </div>
           </div>
@@ -209,15 +309,31 @@ export function App() {
         </nav>
 
         <div className="p-3 border-t border-[#232A3B] space-y-2 text-[10px] font-mono">
-          <div className="bg-[#0F131C] border border-[#232A3B] rounded p-2">
-            <div className="text-[#64748B] uppercase">Simulation State</div>
-            <div className="text-[#E2E8F0] mt-0.5 tabular-nums">
+          <div className="bg-[#0F131C] border border-[#232A3B] rounded p-2 space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="text-[#64748B] uppercase">Real-Time WS</span>
+              <span
+                className={
+                  connectionState === "connected"
+                    ? "text-[#4ADE80]"
+                    : connectionState === "reconnecting"
+                      ? "text-[#FBBF24]"
+                      : "text-[#94A3B8]"
+                }
+              >
+                {connectionState.toUpperCase()}
+              </span>
+            </div>
+            <div className="text-[#E2E8F0] tabular-nums">
               Tick #{dashboard?.simulation_tick ?? 0} &bull;{" "}
               {dashboard ? `${dashboard.pipeline_duration_ms.toFixed(0)} ms` : "--"}
             </div>
+            <div className="text-[#64748B] truncate">
+              DB: {dashboard?.database_backend ?? "initializing"}
+            </div>
           </div>
           <div className="text-[#94A3B8] leading-snug">
-            Prototype simulation only. No real emergency dispatch. Human authorisation required.
+            Sample scenarios explicitly labelled. Human verification required before field dispatch.
           </div>
         </div>
       </aside>
@@ -246,6 +362,26 @@ export function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {dashboard && (
+              <label className="inline-flex items-center gap-1.5 text-xs bg-[#161C2A] border border-[#232A3B] rounded px-2 py-1">
+                <Globe className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+                <span className="sr-only">Select Operational Scenario Region</span>
+                <select
+                  aria-label="Active Operational Region Scenario"
+                  disabled={busyAction !== null}
+                  value={dashboard.active_scenario_id}
+                  onChange={(e) => handleSwitchScenario(e.target.value)}
+                  className="bg-transparent text-xs font-mono text-[#E2E8F0] focus:outline-none"
+                >
+                  {dashboard.available_scenarios.map((sc) => (
+                    <option key={sc.id} value={sc.id} className="bg-[#111622] text-[#E2E8F0]">
+                      {sc.name} ({sc.country})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             <button
               type="button"
               disabled={busyAction !== null}
@@ -273,13 +409,19 @@ export function App() {
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-50 text-xs font-semibold text-white transition-colors"
             >
               <Play className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{busyAction === "simulate" ? "Running..." : "Run Simulation"}</span>
+              <span>{busyAction === "simulate" ? "Running..." : "Run 9-Agent Pipeline"}</span>
             </button>
           </div>
         </header>
 
         {/* Live Feedback Banners */}
         <div aria-live="polite" className="px-4 pt-2 empty:hidden space-y-2">
+          {liveAgentBanner && (
+            <div className="bg-[#0284C7]/15 border border-[#0284C7]/40 text-[#38BDF8] px-3 py-1.5 rounded text-xs font-mono flex items-center gap-2">
+              <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Live Orchestrator: {liveAgentBanner}</span>
+            </div>
+          )}
           {errorMsg && (
             <div
               role="alert"
@@ -310,14 +452,10 @@ export function App() {
         </div>
 
         {/* Main Scrollable Workspace */}
-        <main
-          id="main-workspace"
-          tabIndex={-1}
-          className="flex-1 overflow-y-auto p-4 space-y-4"
-        >
+        <main id="main-workspace" tabIndex={-1} className="flex-1 overflow-y-auto p-4 space-y-4">
           {loading && !dashboard ? (
             <div className="bg-[#111622] border border-[#232A3B] rounded p-8 text-center text-xs font-mono text-[#94A3B8]">
-              Initializing Ripple-Rescue multi-agent orchestrator and scenario state...
+              Initializing Ripple-Rescue 9-agent orchestrator and persistent database...
             </div>
           ) : !dashboard ? (
             <div className="bg-[#111622] border border-[#232A3B] rounded p-8 text-center space-y-3">
@@ -337,8 +475,10 @@ export function App() {
               {activeScreen === "command" && (
                 <CommandCentreScreen
                   data={dashboard}
+                  recentEvents={recentEvents}
                   busyAction={busyAction}
                   onApproveDelivery={handleApproveDelivery}
+                  onRejectDelivery={(id) => handleRejectDelivery(id)}
                   onAdvanceDeliveryStatus={handleAdvanceStatus}
                   onSelectScreen={(scr) => setActiveScreen(scr as ScreenId)}
                 />
@@ -348,16 +488,25 @@ export function App() {
                   data={dashboard}
                   busyAction={busyAction}
                   onUpdateWeights={handleUpdateWeights}
+                  onCreateIncident={handleCreateIncident}
+                  onUpdateIncident={handleUpdateIncident}
+                  onCreateCommunity={handleCreateCommunity}
                 />
               )}
               {activeScreen === "inventory" && (
-                <ResourceInventoryScreen data={dashboard} />
+                <ResourceInventoryScreen
+                  data={dashboard}
+                  busyAction={busyAction}
+                  onCreateWarehouse={handleCreateWarehouse}
+                  onUpdateWarehouseStock={handleUpdateWarehouseStock}
+                />
               )}
               {activeScreen === "fleet" && (
                 <FleetOperationsScreen
                   data={dashboard}
                   busyAction={busyAction}
                   onToggleBreakdown={handleToggleBreakdown}
+                  onCreateVehicle={handleCreateVehicle}
                 />
               )}
               {activeScreen === "deliveries" && (
@@ -365,6 +514,7 @@ export function App() {
                   data={dashboard}
                   busyAction={busyAction}
                   onApproveDelivery={handleApproveDelivery}
+                  onRejectDelivery={handleRejectDelivery}
                   onAdvanceDeliveryStatus={handleAdvanceStatus}
                   onToggleRoadClosure={handleToggleClosure}
                   onAddRoadClosure={handleAddClosure}

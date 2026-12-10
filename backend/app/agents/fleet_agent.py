@@ -1,4 +1,4 @@
-"""Agent 4: Fleet Management for vehicle availability, capacity, and breakdown tracking."""
+"""Agent 5: Fleet Management for vehicle availability, capacity, and breakdown tracking."""
 
 from typing import Any, Dict, List, Tuple
 
@@ -6,7 +6,7 @@ from backend.app.models.domain import Vehicle, VehicleStatus
 
 
 class FleetManagementAgent:
-    agent_id = "AGT-04"
+    agent_id = "AGT-05"
     agent_name = "Fleet Management"
     stage_code = "STG-05"
     responsibility = (
@@ -16,7 +16,7 @@ class FleetManagementAgent:
 
     async def run(
         self, vehicles: List[Vehicle]
-    ) -> Tuple[Dict[str, Any], float, str, str, List[str], Dict[str, Any]]:
+    ) -> Tuple[Dict[str, Any], float, str, str, List[str], List[str], Dict[str, Any]]:
         warnings: List[str] = []
         available = [v for v in vehicles if v.status == VehicleStatus.AVAILABLE]
         assigned = [
@@ -24,7 +24,6 @@ class FleetManagementAgent:
         ]
         unavailable = [v for v in vehicles if v.status == VehicleStatus.UNAVAILABLE]
 
-        # Enforce no duplicate delivery assignment invariant
         seen_deliveries = set()
         for v in assigned:
             if v.assigned_delivery_id:
@@ -45,7 +44,7 @@ class FleetManagementAgent:
 
         total_avail_cap = round(sum(v.capacity_kg for v in available), 1)
         explanation = (
-            f"Fleet status across {len(vehicles)} units: {len(available)} available "
+            f"Fleet status across {len(vehicles)} unit(s): {len(available)} available "
             f"({total_avail_cap:,.0f} kg payload capacity), {len(assigned)} assigned/en-route, "
             f"{len(unavailable)} unavailable."
         )
@@ -60,4 +59,12 @@ class FleetManagementAgent:
             "available_vehicles": available,
             "available_capacity_kg": total_avail_cap,
         }
-        return outputs, 1.0, "deterministic-fleet-registry", explanation, warnings, payload
+        return (
+            outputs,
+            1.0,
+            "deterministic-fleet-registry",
+            explanation,
+            warnings,
+            ["fleet-registry"],
+            payload,
+        )
