@@ -76,7 +76,7 @@ This report documents the concrete architecture, verified code paths, automated 
 
 ## 6. Google Services
 
-Complete architectural matrix, source files, IAM permissions, fallback behavior, and test evidence are documented in [GOOGLE_SERVICES.md](file:///Users/umimac/Documents/Ripple_Rescue/GOOGLE_SERVICES.md). All 8 services (**Vertex AI/Gemini**, **Cloud Firestore**, **Cloud Storage**, **Cloud Logging**, **Cloud Run**, **Cloud Translation**, **Firebase Auth**, **Cloud Pub/Sub**) are implemented via official SDKs in `backend/app/gcp/` and exposed through live API + UI controls (`AgentNetworkScreen` GCP matrix, `DeliveryPlanningScreen` EN/TE/HI translator, `LiveIncidentsScreen` Evidence Vault, and topbar RBAC role switcher).
+Complete architectural matrix, source files, IAM permissions, fallback behavior, and test evidence are documented in [GOOGLE_SERVICES.md](GOOGLE_SERVICES.md). All 8 services (**Vertex AI/Gemini**, **Cloud Firestore**, **Cloud Storage**, **Cloud Logging**, **Cloud Run**, **Cloud Translation**, **Firebase Auth**, **Cloud Pub/Sub**) are implemented via official SDKs in `backend/app/gcp/` and exposed through live API + UI controls (`AgentNetworkScreen` GCP matrix, `DeliveryPlanningScreen` EN/TE/HI translator, `LiveIncidentsScreen` Evidence Vault, and topbar RBAC role switcher).
 
 ---
 
