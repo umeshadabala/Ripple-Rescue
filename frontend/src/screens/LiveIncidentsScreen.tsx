@@ -1,9 +1,11 @@
-import { useState } from "react";
-import { PlusCircle, SlidersHorizontal } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Download, FileUp, PlusCircle, SlidersHorizontal } from "lucide-react";
+import { apiClient } from "../api/client";
 import type {
   DashboardResponse,
   DemandWeights,
   GeocodedLocation,
+  IncidentDocumentRecord,
   IncidentLifecycleStatus,
 } from "../types/api";
 import { LocationSearchInput } from "../components/LocationSearchInput";
@@ -72,6 +74,49 @@ export function LiveIncidentsScreen({
   const [commLon, setCommLon] = useState("80.6200");
   const [commPop, setCommPop] = useState("2200");
   const [commSeverity, setCommSeverity] = useState("0.80");
+
+  // Incident document vault state (Cloud Storage)
+  const [docIncidentId, setDocIncidentId] = useState(data.emergency_incidents[0]?.id ?? "");
+  const [documents, setDocuments] = useState<IncidentDocumentRecord[]>([]);
+  const [docBusy, setDocBusy] = useState(false);
+  const [docMessage, setDocMessage] = useState<string | null>(null);
+  const [docError, setDocError] = useState<string | null>(null);
+
+  const loadDocuments = useCallback(async (incId: string) => {
+    if (!incId) return;
+    try {
+      const res = await apiClient.listDocuments(incId);
+      if (Array.isArray(res?.documents)) {
+        setDocuments(res.documents);
+      }
+    } catch {
+      // Optional vault endpoint when running in isolated mock tests
+    }
+  }, []);
+
+  useEffect(() => {
+    if (docIncidentId) {
+      void loadDocuments(docIncidentId);
+    }
+  }, [docIncidentId, loadDocuments]);
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !docIncidentId) return;
+    setDocBusy(true);
+    setDocError(null);
+    setDocMessage(null);
+    try {
+      const uploaded = await apiClient.uploadDocument(docIncidentId, file);
+      setDocuments((prev) => [uploaded, ...prev]);
+      setDocMessage(`Stored '${uploaded.filename}' via ${uploaded.storage_backend}.`);
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : "Document upload rejected.");
+    } finally {
+      setDocBusy(false);
+      e.target.value = "";
+    }
+  };
 
   const selectedIncident = data.incidents.find((i) => i.id === selectedId) ?? data.incidents[0];
   const selectedAssessment =
@@ -639,6 +684,90 @@ export function LiveIncidentsScreen({
           <p className="font-mono text-[#E2E8F0]">{selectedAssessment.priority_explanation}</p>
         </section>
       )}
+
+      {/* Incident Documents Vault (Cloud Storage / Private Fallback) */}
+      <section
+        aria-label="Incident Evidence Documents"
+        className="bg-[#111622] border border-[#232A3B] rounded overflow-hidden"
+      >
+        <div className="px-3 py-2.5 bg-[#161C2A] border-b border-[#232A3B] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FileUp className="w-4 h-4 text-[#38BDF8]" aria-hidden="true" />
+            <h2 className="text-xs font-mono font-semibold uppercase tracking-wide">
+              Incident Reports &amp; Evidence Vault (Cloud Storage)
+            </h2>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <select
+              aria-label="Incident for evidence documents"
+              value={docIncidentId}
+              onChange={(e) => setDocIncidentId(e.target.value)}
+              className="px-2 py-1 rounded bg-[#0B0E14] border border-[#232A3B] font-mono text-[11px]"
+            >
+              {data.emergency_incidents.map((inc) => (
+                <option key={inc.id} value={inc.id}>
+                  {inc.id} — {inc.location_name}
+                </option>
+              ))}
+            </select>
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#EA580C] hover:bg-[#C2410C] text-white text-[11px] font-semibold cursor-pointer">
+              <span>{docBusy ? "Uploading..." : "Upload Evidence"}</span>
+              <input
+                type="file"
+                aria-label="Upload incident document"
+                accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg,text/plain,text/csv,application/json,application/pdf,image/png,image/jpeg"
+                disabled={docBusy || !docIncidentId}
+                onChange={(e) => void handleFileUpload(e)}
+                className="sr-only"
+              />
+            </label>
+          </div>
+        </div>
+        <div className="p-3 space-y-2 text-xs">
+          {docError && (
+            <div role="alert" className="text-[#F87171] font-mono text-[11px]">
+              {docError}
+            </div>
+          )}
+          {docMessage && <div className="text-[#4ADE80] font-mono text-[11px]">{docMessage}</div>}
+          {documents.length === 0 ? (
+            <div className="text-[#94A3B8] text-[11px]">
+              No documents attached for this incident. Allowed: TXT, CSV, JSON, PDF, PNG, JPG (max 5
+              MiB, stored privately with V4 signed URLs when GCS is configured).
+            </div>
+          ) : (
+            <ul className="space-y-1.5">
+              {documents.map((doc) => (
+                <li
+                  key={doc.document_id}
+                  className="bg-[#0F131C] border border-[#232A3B] rounded px-3 py-2 flex items-center justify-between gap-2"
+                >
+                  <div>
+                    <div className="font-mono text-[11px] text-[#E2E8F0]">
+                      {doc.filename}{" "}
+                      <span className="text-[#64748B]">
+                        ({doc.content_type}, {(doc.size_bytes / 1024).toFixed(1)} KB)
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-[#64748B]">
+                      {doc.storage_backend} &bull; uploaded by {doc.uploaded_by}
+                    </div>
+                  </div>
+                  <a
+                    href={doc.signed_url ?? apiClient.getDocumentDownloadUrl(doc.document_id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#161C2A] border border-[#232A3B] text-[11px] text-[#38BDF8] hover:underline"
+                  >
+                    <Download className="w-3 h-3" aria-hidden="true" />
+                    <span>Download</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

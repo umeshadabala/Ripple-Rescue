@@ -1,22 +1,44 @@
 import type {
+  AuthUserResponse,
   Coordinates,
   DashboardResponse,
   DeliveryProposal,
   DeliveryStatus,
   DemandWeights,
+  DraftNoticeResponse,
+  GCPStatusResponse,
   GeocodedLocation,
+  IncidentDocumentRecord,
   IncidentLifecycleStatus,
   SupplyBundle,
+  TranslateResponse,
+  UserRole,
   WeatherObservation,
 } from "../types/api";
 
+let activeDevRole: UserRole = "controller";
+
+export function setActiveDevRole(role: UserRole): void {
+  activeDevRole = role;
+}
+
+export function getActiveDevRole(): UserRole {
+  return activeDevRole;
+}
+
 async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== "undefined" && options?.body instanceof FormData;
+  const headers: Record<string, string> = {
+    "X-Dev-Role": activeDevRole,
+    ...((options?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (!isFormData && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+
   const response = await fetch(url, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(options?.headers ?? {}),
-    },
     ...options,
+    headers,
   });
 
   if (!response.ok) {
@@ -35,7 +57,50 @@ async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const apiClient = {
-  getDashboard: () => apiRequest<DashboardResponse>("/api/dashboard"),
+  getDashboard: (signal?: AbortSignal) =>
+    apiRequest<DashboardResponse>("/api/dashboard", { signal }),
+
+  getAuthMe: () => apiRequest<AuthUserResponse>("/api/auth/me"),
+
+  getGcpStatus: () => apiRequest<GCPStatusResponse>("/api/gcp/status"),
+
+  translateNotice: (payload: {
+    text: string;
+    target_language: "en" | "te" | "hi";
+    source_language?: "en" | "te" | "hi";
+  }) =>
+    apiRequest<TranslateResponse>("/api/translate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  draftReliefNotice: (payload: {
+    community_name: string;
+    supplies_summary: string;
+    eta_minutes: number;
+  }) =>
+    apiRequest<DraftNoticeResponse>("/api/briefing/draft-notice", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listDocuments: (incidentId?: string) =>
+    apiRequest<{ documents: IncidentDocumentRecord[] }>(
+      incidentId ? `/api/documents?incident_id=${encodeURIComponent(incidentId)}` : "/api/documents"
+    ),
+
+  uploadDocument: (incidentId: string, file: File) => {
+    const formData = new FormData();
+    formData.append("incident_id", incidentId);
+    formData.append("file", file);
+    return apiRequest<IncidentDocumentRecord>("/api/documents", {
+      method: "POST",
+      body: formData,
+    });
+  },
+
+  getDocumentDownloadUrl: (documentId: string) =>
+    `/api/documents/${encodeURIComponent(documentId)}/download`,
 
   searchLocations: (query: string, limit = 5) =>
     apiRequest<{ query: string; results: GeocodedLocation[]; error: string | null }>(

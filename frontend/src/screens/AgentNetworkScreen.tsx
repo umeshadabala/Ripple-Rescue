@@ -1,5 +1,17 @@
-import { ArrowRight, CloudRain, Cpu, FileText, History, Network } from "lucide-react";
-import type { DashboardResponse } from "../types/api";
+import { useEffect, useState } from "react";
+import {
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Cloud,
+  CloudRain,
+  Cpu,
+  FileText,
+  History,
+  Network,
+} from "lucide-react";
+import { apiClient } from "../api/client";
+import type { AuditLogEntry, DashboardResponse, GCPStatusResponse } from "../types/api";
 import { StatusBadge } from "../components/StatusBadge";
 
 interface AgentNetworkScreenProps {
@@ -11,6 +23,47 @@ interface AgentNetworkScreenProps {
 export function AgentNetworkScreen({ data, busyAction, onRunPipeline }: AgentNetworkScreenProps) {
   const { agents, timeline, briefing, weather, pipeline_duration_ms, run_history, audit_log } =
     data;
+  const [gcpStatus, setGcpStatus] = useState<GCPStatusResponse | null>(null);
+  const [auditOffset, setAuditOffset] = useState(0);
+  const [pagedAudit, setPagedAudit] = useState<AuditLogEntry[] | null>(null);
+  const [auditTotal, setAuditTotal] = useState(audit_log.length);
+  const AUDIT_PAGE_SIZE = 8;
+
+  useEffect(() => {
+    let active = true;
+    apiClient
+      .getGcpStatus()
+      .then((res) => {
+        if (active && Array.isArray(res?.services)) setGcpStatus(res);
+      })
+      .catch(() => {
+        // Ignore in isolated component tests without GCP endpoint mock
+      });
+    return () => {
+      active = false;
+    };
+  }, [data.simulation_tick]);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`/api/audit-logs?limit=${AUDIT_PAGE_SIZE}&offset=${auditOffset}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (active && res && Array.isArray(res.items)) {
+          setPagedAudit(res.items);
+          setAuditTotal(Number(res.total ?? res.items.length));
+        }
+      })
+      .catch(() => {
+        // Fallback to local slice
+      });
+    return () => {
+      active = false;
+    };
+  }, [auditOffset, data.simulation_tick, audit_log.length]);
+
+  const displayedAudit = pagedAudit ?? audit_log.slice(auditOffset, auditOffset + AUDIT_PAGE_SIZE);
+  const effectiveTotal = pagedAudit ? auditTotal : audit_log.length;
 
   return (
     <div className="space-y-4">
@@ -289,16 +342,43 @@ export function AgentNetworkScreen({ data, busyAction, onRunPipeline }: AgentNet
 
         <section
           aria-label="Operational Audit Log"
-          className="bg-[#111622] border border-[#232A3B] rounded overflow-hidden"
+          className="bg-[#111622] border border-[#232A3B] rounded overflow-hidden flex flex-col"
         >
-          <div className="px-3 py-2 bg-[#161C2A] border-b border-[#232A3B] flex items-center gap-2">
-            <History className="w-3.5 h-3.5 text-[#EA580C]" aria-hidden="true" />
-            <h2 className="text-xs font-mono font-semibold uppercase tracking-wide">
-              Persisted Audit Trail ({audit_log.length})
-            </h2>
+          <div className="px-3 py-2 bg-[#161C2A] border-b border-[#232A3B] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <History className="w-3.5 h-3.5 text-[#EA580C]" aria-hidden="true" />
+              <h2 className="text-xs font-mono font-semibold uppercase tracking-wide">
+                Persisted Audit Trail ({effectiveTotal})
+              </h2>
+            </div>
+            {effectiveTotal > AUDIT_PAGE_SIZE && (
+              <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                <button
+                  type="button"
+                  disabled={auditOffset === 0}
+                  onClick={() => setAuditOffset((o) => Math.max(0, o - AUDIT_PAGE_SIZE))}
+                  className="p-0.5 rounded bg-[#0F131C] border border-[#232A3B] disabled:opacity-40"
+                  aria-label="Previous audit page"
+                >
+                  <ChevronLeft className="w-3 h-3" aria-hidden="true" />
+                </button>
+                <span className="text-[#94A3B8]">
+                  {auditOffset + 1}–{Math.min(auditOffset + AUDIT_PAGE_SIZE, effectiveTotal)}
+                </span>
+                <button
+                  type="button"
+                  disabled={auditOffset + AUDIT_PAGE_SIZE >= effectiveTotal}
+                  onClick={() => setAuditOffset((o) => o + AUDIT_PAGE_SIZE)}
+                  className="p-0.5 rounded bg-[#0F131C] border border-[#232A3B] disabled:opacity-40"
+                  aria-label="Next audit page"
+                >
+                  <ChevronRight className="w-3 h-3" aria-hidden="true" />
+                </button>
+              </div>
+            )}
           </div>
-          <div className="p-2 space-y-1.5 max-h-56 overflow-y-auto text-xs">
-            {audit_log.map((aud) => (
+          <div className="p-2 space-y-1.5 max-h-56 overflow-y-auto text-xs flex-1">
+            {displayedAudit.map((aud) => (
               <div
                 key={aud.id}
                 className="bg-[#0F131C] border border-[#232A3B] rounded px-2.5 py-1.5 flex items-start justify-between gap-2"
@@ -317,6 +397,44 @@ export function AgentNetworkScreen({ data, busyAction, onRunPipeline }: AgentNet
           </div>
         </section>
       </div>
+
+      {/* Honest Google Cloud Services Integration Matrix */}
+      {gcpStatus && (
+        <section
+          aria-label="Google Cloud Services Integration Status"
+          className="bg-[#111622] border border-[#232A3B] rounded overflow-hidden"
+        >
+          <div className="px-3 py-2 bg-[#161C2A] border-b border-[#232A3B] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Cloud className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
+              <h2 className="text-xs font-mono font-semibold uppercase tracking-wide">
+                Google Cloud Services Integration Status ({gcpStatus.persistence_backend})
+              </h2>
+            </div>
+            <span className="text-[10px] font-mono text-[#94A3B8]">
+              GCP Project:{" "}
+              {gcpStatus.project_id_configured ? "Configured" : "Not configured (Local Fallback)"}
+            </span>
+          </div>
+          <div className="p-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs">
+            {gcpStatus.services.map((svc) => (
+              <div
+                key={svc.service}
+                className="bg-[#0F131C] border border-[#232A3B] rounded p-2.5 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-semibold text-[#E2E8F0] text-[11px]">{svc.service}</span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#161C2A] text-[#38BDF8]">
+                    {svc.status}
+                  </span>
+                </div>
+                <div className="text-[10px] font-mono text-[#EA580C]">{svc.mode}</div>
+                <div className="text-[11px] text-[#94A3B8] leading-snug">{svc.details}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

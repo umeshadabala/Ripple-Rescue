@@ -1,8 +1,9 @@
-"""Central EmergencyOrchestrator coordinating all 9 specialist agents with retries and traces."""
+"""Central EmergencyOrchestrator coordinating 9 specialist agents concurrently with timeouts and traces."""
 
+import asyncio
 import time
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from backend.app.agents.base import execute_agent_step, utc_now_iso
 from backend.app.agents.demand_agent import DemandForecastingAgent
@@ -15,6 +16,7 @@ from backend.app.agents.optimisation_agent import ResourceOptimisationAgent
 from backend.app.agents.route_agent import RouteIntelligenceAgent
 from backend.app.agents.weather_agent import WeatherIntelligenceAgent
 from backend.app.core.config import Settings
+from backend.app.gcp.cloud_logging import incident_id_ctx
 from backend.app.models.domain import (
     AffectedCommunity,
     AgentExecutionReport,
@@ -85,6 +87,7 @@ class EmergencyOrchestrator:
         self.optimisation_agent = ResourceOptimisationAgent()
         self.dispatch_agent = DispatchCoordinationAgent()
         self.monitoring_agent = MonitoringVerificationAgent(settings)
+        self._idempotency_cache: Dict[str, OrchestrationOutput] = {}
 
     @staticmethod
     def _build_alerts(
@@ -184,12 +187,59 @@ class EmergencyOrchestrator:
         refresh_weather: bool = False,
         existing_proposals: Optional[List[DeliveryProposal]] = None,
         triggered_by: str = "operator",
+        idempotency_key: Optional[str] = None,
     ) -> OrchestrationOutput:
+        if idempotency_key and idempotency_key in self._idempotency_cache:
+            return self._idempotency_cache[idempotency_key]
+
         pipeline_t0 = time.perf_counter()
         started_at = utc_now_iso()
         run_id = f"RUN-{int(time.time() * 1000)}"
         reports: List[AgentExecutionReport] = []
         timeline: List[AgentTimelineEvent] = []
+        inc_ctx_val = ",".join(inc.id for inc in emergency_incidents[:3]) or scenario_id
+        inc_token = incident_id_ctx.set(inc_ctx_val)
+        try:
+            return await self._execute_pipeline(
+                pipeline_t0=pipeline_t0,
+                started_at=started_at,
+                run_id=run_id,
+                scenario_id=scenario_id,
+                emergency_incidents=emergency_incidents,
+                communities=communities,
+                warehouses=warehouses,
+                vehicles=vehicles,
+                hazards=hazards,
+                weights=weights,
+                refresh_weather=refresh_weather,
+                existing_proposals=existing_proposals,
+                triggered_by=triggered_by,
+                reports=reports,
+                timeline=timeline,
+                idempotency_key=idempotency_key,
+            )
+        finally:
+            incident_id_ctx.reset(inc_token)
+
+    async def _execute_pipeline(
+        self,
+        pipeline_t0: float,
+        started_at: str,
+        run_id: str,
+        scenario_id: str,
+        emergency_incidents: List[EmergencyIncident],
+        communities: List[AffectedCommunity],
+        warehouses: List[Warehouse],
+        vehicles: List[Vehicle],
+        hazards: List[HazardZone],
+        weights: DemandWeights,
+        refresh_weather: bool,
+        existing_proposals: Optional[List[DeliveryProposal]],
+        triggered_by: str,
+        reports: List[AgentExecutionReport],
+        timeline: List[AgentTimelineEvent],
+        idempotency_key: Optional[str],
+    ) -> OrchestrationOutput:
 
         # 1. Weather Intelligence Agent (retries once on transient failure)
         wx_rep, wx_evt, wx_payload = await execute_agent_step(
@@ -252,48 +302,45 @@ class EmergencyOrchestrator:
         timeline.append(dem_evt)
         assessments: List[CommunityDemandAssessment] = dem_payload or []
 
-        # 4. Inventory Intelligence Agent
-        inv_rep, inv_evt, _ = await execute_agent_step(
-            self.inventory_agent.agent_id,
-            self.inventory_agent.agent_name,
-            self.inventory_agent.stage_code,
-            self.inventory_agent.responsibility,
-            {"warehouses": len(warehouses)},
-            lambda: self.inventory_agent.run(warehouses, assessments),
-            event_bus=self.event_bus,
+        # 4, 5, 6 run concurrently once demand assessments and weather observations are ready
+        (inv_res, flt_res, rte_res) = await asyncio.gather(
+            execute_agent_step(
+                self.inventory_agent.agent_id,
+                self.inventory_agent.agent_name,
+                self.inventory_agent.stage_code,
+                self.inventory_agent.responsibility,
+                {"warehouses": len(warehouses)},
+                lambda: self.inventory_agent.run(warehouses, assessments),
+                event_bus=self.event_bus,
+            ),
+            execute_agent_step(
+                self.fleet_agent.agent_id,
+                self.fleet_agent.agent_name,
+                self.fleet_agent.stage_code,
+                self.fleet_agent.responsibility,
+                {"vehicles": len(vehicles)},
+                lambda: self.fleet_agent.run(vehicles),
+                event_bus=self.event_bus,
+            ),
+            execute_agent_step(
+                self.route_agent.agent_id,
+                self.route_agent.agent_name,
+                self.route_agent.stage_code,
+                self.route_agent.responsibility,
+                {
+                    "pairs": len(warehouses) * len(communities),
+                    "active_hazards": [h.id for h in hazards if h.active],
+                },
+                lambda: self.route_agent.run(warehouses, communities, hazards, weather_obs),
+                event_bus=self.event_bus,
+                max_retries=1,
+            ),
         )
-        reports.append(inv_rep)
-        timeline.append(inv_evt)
-
-        # 5. Fleet Management Agent
-        flt_rep, flt_evt, _ = await execute_agent_step(
-            self.fleet_agent.agent_id,
-            self.fleet_agent.agent_name,
-            self.fleet_agent.stage_code,
-            self.fleet_agent.responsibility,
-            {"vehicles": len(vehicles)},
-            lambda: self.fleet_agent.run(vehicles),
-            event_bus=self.event_bus,
-        )
-        reports.append(flt_rep)
-        timeline.append(flt_evt)
-
-        # 6. Route Intelligence Agent (retries once on transient failure)
-        rte_rep, rte_evt, rte_payload = await execute_agent_step(
-            self.route_agent.agent_id,
-            self.route_agent.agent_name,
-            self.route_agent.stage_code,
-            self.route_agent.responsibility,
-            {
-                "pairs": len(warehouses) * len(communities),
-                "active_hazards": [h.id for h in hazards if h.active],
-            },
-            lambda: self.route_agent.run(warehouses, communities, hazards, weather_obs),
-            event_bus=self.event_bus,
-            max_retries=1,
-        )
-        reports.append(rte_rep)
-        timeline.append(rte_evt)
+        inv_rep, inv_evt, _ = inv_res
+        flt_rep, flt_evt, _ = flt_res
+        rte_rep, rte_evt, rte_payload = rte_res
+        reports.extend([inv_rep, flt_rep, rte_rep])
+        timeline.extend([inv_evt, flt_evt, rte_evt])
         routes: List[RouteAssessment] = rte_payload or []
 
         # 7. Resource Optimisation Agent
@@ -383,7 +430,7 @@ class EmergencyOrchestrator:
             ),
         )
 
-        return OrchestrationOutput(
+        output = OrchestrationOutput(
             pipeline_duration_ms=total_ms,
             weather=weather_obs,
             disaster_feed=disaster_feed,
@@ -398,3 +445,8 @@ class EmergencyOrchestrator:
             alerts=alerts,
             briefing=briefing,
         )
+        if idempotency_key:
+            if len(self._idempotency_cache) >= 32:
+                self._idempotency_cache.clear()
+            self._idempotency_cache[idempotency_key] = output
+        return output

@@ -4,6 +4,8 @@ from typing import List, Optional
 
 from pydantic import BaseModel, Field
 
+from backend.app.gcp.firebase_auth import UserRole
+from backend.app.gcp.storage_service import IncidentDocumentRecord
 from backend.app.models.domain import (
     AffectedCommunity,
     AgentExecutionReport,
@@ -242,3 +244,67 @@ class RoutesResponse(BaseModel):
 
 class EventsHistoryResponse(BaseModel):
     events: List[RealtimeEvent]
+
+
+class AuthUserResponse(BaseModel):
+    uid: str
+    email: Optional[str] = None
+    role: UserRole
+    auth_source: str
+    auth_required: bool
+    allow_dev_role_headers: bool
+
+
+class TranslateRequest(BaseModel):
+    text: str = Field(..., min_length=2, max_length=2000)
+    target_language: str = Field(..., pattern="^(en|te|hi)$")
+    source_language: str = Field(default="en", pattern="^(en|te|hi)$")
+
+
+class TranslateResponse(BaseModel):
+    original_text: str
+    translated_text: str
+    source_language: str
+    target_language: str
+    language_name: str
+    preserved_numbers: List[str]
+    numbers_preserved_intact: bool
+    provider: str
+    requires_human_review: bool
+    review_notice: str
+
+
+class DraftNoticeRequest(BaseModel):
+    community_name: str = Field(..., min_length=2, max_length=120)
+    supplies_summary: str = Field(..., min_length=2, max_length=300)
+    eta_minutes: float = Field(..., gt=0, le=2880)
+
+
+class DraftNoticeResponse(BaseModel):
+    english_message: str
+    safety_note: str
+    source: str
+
+
+class DocumentsListResponse(BaseModel):
+    documents: List[IncidentDocumentRecord]
+
+
+class AuditLogsPageResponse(BaseModel):
+    items: List[AuditLogEntry]
+    total: int
+    limit: int
+    offset: int
+
+
+class GCPServiceStatusItem(BaseModel):
+    service: str
+    status: str
+    mode: str
+    details: str
+
+
+class GCPStatusResponse(BaseModel):
+    project_id_configured: bool
+    persistence_backend: str
+    services: List[GCPServiceStatusItem]

@@ -29,6 +29,7 @@ frontend/.vite/
 *.db-shm
 *.db-wal
 ripple_rescue.db*
+data/
 
 # IDE & OS
 .DS_Store

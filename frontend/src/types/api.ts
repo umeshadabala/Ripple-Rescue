@@ -401,3 +401,60 @@ export interface DashboardResponse {
   audit_log: AuditLogEntry[];
   weights: DemandWeights;
 }
+
+export type UserRole = "admin" | "controller" | "warehouse_operator" | "responder";
+
+export interface AuthUserResponse {
+  uid: string;
+  email: string | null;
+  role: UserRole;
+  auth_source: string;
+  auth_required: boolean;
+  allow_dev_role_headers: boolean;
+}
+
+export interface TranslateResponse {
+  original_text: string;
+  translated_text: string;
+  source_language: string;
+  target_language: string;
+  language_name: string;
+  preserved_numbers: string[];
+  numbers_preserved_intact: boolean;
+  provider: string;
+  requires_human_review: boolean;
+  review_notice: string;
+}
+
+export interface DraftNoticeResponse {
+  english_message: string;
+  safety_note: string;
+  source: string;
+}
+
+export interface IncidentDocumentRecord {
+  document_id: string;
+  incident_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  storage_backend: "google-cloud-storage" | "local-private-vault";
+  object_path: string;
+  signed_url: string | null;
+  uploaded_by: string;
+  uploaded_at: string;
+  is_private: boolean;
+}
+
+export interface GCPServiceStatusItem {
+  service: string;
+  status: string;
+  mode: string;
+  details: string;
+}
+
+export interface GCPStatusResponse {
+  project_id_configured: boolean;
+  persistence_backend: string;
+  services: GCPServiceStatusItem[];
+}

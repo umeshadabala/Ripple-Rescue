@@ -3,7 +3,7 @@
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Deque, Dict, List, Set
+from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
 from backend.app.models.domain import RealtimeEvent
 
@@ -11,11 +11,16 @@ from backend.app.models.domain import RealtimeEvent
 class EventBus:
     """In-process pub/sub event bus broadcasting typed updates to WebSocket clients."""
 
-    def __init__(self, history_limit: int = 100) -> None:
+    def __init__(
+        self,
+        history_limit: int = 100,
+        external_sink: Optional[Callable[[str, str, Dict[str, Any]], bool]] = None,
+    ) -> None:
         self._subscribers: Set[asyncio.Queue[RealtimeEvent]] = set()
         self._history: Deque[RealtimeEvent] = deque(maxlen=history_limit)
         self._sequence: int = 0
         self._lock = asyncio.Lock()
+        self._external_sink = external_sink
 
     def subscribe(self) -> asyncio.Queue[RealtimeEvent]:
         """Register a new subscriber queue."""
@@ -53,4 +58,6 @@ class EventBus:
                     stale.append(q)
             for q in stale:
                 self._subscribers.discard(q)
-            return event
+        if self._external_sink is not None:
+            self._external_sink(event.event_id, event.event_type, event.payload)
+        return event

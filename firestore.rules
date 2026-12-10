@@ -1,0 +1,856 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Ripple-Rescue Emergency Logistics Platform
+// ===============================================================
+//
+// Authentication & Authorization:
+//   - All client access requires Firebase Authentication (request.auth != null).
+//   - Authority is derived strictly from Firebase Auth custom claims:
+//       request.auth.token.role in ['admin', 'controller', 'warehouse_operator', 'responder']
+//   - Roles:
+//       * "admin": full system configuration & management
+//       * "controller": create/update incidents, communities, hazards, and approve/reject deliveries
+//       * "warehouse_operator": update warehouse available_stock and register/maintain standby vehicles
+//       * "responder": read operational state, upload supporting incident documents,
+//                      and advance delivery milestones (DISPATCHED / IN_TRANSIT / DELIVERED / FAILED)
+//
+// Shared Nested Types:
+//   - Coordinates: { lat: number (-90..90), lon: number (-180..180) }
+//   - SupplyBundle: { water_liters: int (0..50000000), food_packs: int (0..50000000), medical_kits: int (0..5000000) }
+//   - Valid ID: string (1..64 chars, ^[a-zA-Z0-9_-]+$)
+//   - Timestamps: Firestore timestamp (recommended FieldValue.serverTimestamp())
+//
+// Collection: incidents/{incidentId}
+//   Fields:
+//     - id: string (optional, must match incidentId, immutable)
+//     - title: string (required, 3..120 chars)
+//     - incident_type: string (optional, 2..80 chars)
+//     - location_name: string (optional, 2..120 chars)
+//     - region: string (optional, 0..100 chars)
+//     - country: string (optional, 0..100 chars)
+//     - coordinates: Coordinates (required)
+//     - severity_score: number (required, 0.05..1.0)
+//     - affected_population: int (optional, 1..50000000)
+//     - status: string (required, enum: ACTIVE, MONITORING, RESOLVED)
+//     - notes: string (optional, 0..500 chars)
+//     - created_at: timestamp (required, recent on create, immutable)
+//     - updated_at: timestamp (optional, recent on update)
+//     - is_simulated: bool (optional)
+//     - data_source: string (optional, enum: scenario-sample, manual-entry)
+//
+// Collection: affected_communities/{communityId}
+//   Fields:
+//     - id: string (optional, must match communityId, immutable)
+//     - incident_id: string (required, valid ID of existing incident, immutable)
+//     - name: string (required, 2..120 chars)
+//     - district: string (optional, 0..100 chars)
+//     - coordinates: Coordinates (required)
+//     - population: int (required, 1..20000000)
+//     - severity_score: number (required, 0.05..1.0)
+//     - vulnerability_index: number (required, 0.0..1.0)
+//     - available_supplies: SupplyBundle (required)
+//     - notes: string (optional, 0..400 chars)
+//     - created_at: timestamp (optional, recent on create, immutable)
+//     - updated_at: timestamp (optional, recent on update)
+//     - is_simulated: bool (optional)
+//     - data_source: string (optional, enum: scenario-sample, manual-entry)
+//
+// Collection: warehouses/{warehouseId}
+//   Fields:
+//     - id: string (optional, must match warehouseId, immutable)
+//     - name: string (required, 2..120 chars)
+//     - region: string (optional, 0..100 chars)
+//     - country: string (optional, 0..100 chars)
+//     - coordinates: Coordinates (required)
+//     - initial_stock: SupplyBundle (optional)
+//     - available_stock: SupplyBundle (required, non-negative ints)
+//     - reserved_stock: SupplyBundle (required, non-negative ints; admin/backend only)
+//     - dispatched_stock: SupplyBundle (required, non-negative ints; admin/backend only)
+//     - created_at: timestamp (optional, recent on create, immutable)
+//     - updated_at: timestamp (optional, recent on update)
+//     - is_simulated: bool (optional)
+//     - data_source: string (optional, enum: scenario-sample, manual-entry)
+//
+// Collection: vehicles/{vehicleId}
+//   Fields:
+//     - id: string (optional, must match vehicleId, immutable)
+//     - callsign: string (required, 2..100 chars)
+//     - vehicle_type: string (required, 2..60 chars)
+//     - driver_name: string (optional, 2..80 chars)
+//     - home_warehouse_id: string (required, valid ID of existing warehouse)
+//     - coordinates: Coordinates (required)
+//     - capacity_kg: number (required, >10.0 && <=100000.0)
+//     - status: string (required, enum: AVAILABLE, ASSIGNED, EN_ROUTE, UNAVAILABLE)
+//     - assigned_delivery_id: string|null (optional, valid ID or null)
+//     - breakdown_reason: string|null (optional, 0..300 chars or null)
+//     - is_simulated: bool (optional)
+//     - tracking_mode: string (optional, enum: simulated-position, depot-standby)
+//     - created_at: timestamp (optional, recent on create, immutable)
+//     - updated_at: timestamp (optional, recent on update)
+//
+// Collection: hazards/{hazardId}
+//   Fields:
+//     - id: string (optional, must match hazardId, immutable)
+//     - name: string (required, 2..200 chars)
+//     - hazard_type: string (required, enum: road_closure, flood_zone, landslide, storm_surge)
+//     - coordinates: Coordinates (required)
+//     - radius_km: number (required, >0.05 && <=100.0)
+//     - polygon: list<Coordinates> (optional, 3..50 points)
+//     - active: bool (required)
+//     - description: string (required, 0..500 chars)
+//     - created_at: timestamp (optional, recent on create, immutable)
+//     - updated_at: timestamp (optional, recent on update)
+//     - is_simulated: bool (optional)
+//     - data_source: string (optional, enum: scenario-sample, manual-entry)
+//
+// Collection: deliveries/{deliveryId}
+//   Fields:
+//     - id: string (optional, must match deliveryId, immutable)
+//     - incident_id: string (required, valid ID, immutable)
+//     - source_warehouse_id: string (required, valid ID, immutable)
+//     - source_warehouse_name: string (required, 2..120 chars, immutable)
+//     - destination_community_id: string (required, valid ID, immutable)
+//     - destination_community_name: string (required, 2..120 chars, immutable)
+//     - vehicle_id: string (required, valid ID, immutable)
+//     - vehicle_callsign: string (required, 2..100 chars, immutable)
+//     - supplies: SupplyBundle (required, immutable)
+//     - payload_weight_kg: number (required, >0 && <=100000.0, immutable)
+//     - priority_score: number (required, 0.0..10.0, immutable)
+//     - priority_tier: string (required, enum: CRITICAL, HIGH, MODERATE, LOW, immutable)
+//     - distance_km: number (required, >=0.0 && <=20000.0, immutable)
+//     - eta_minutes: number (required, >=0.0 && <=50000.0, immutable)
+//     - route_id: string (required, 1..64 chars, immutable)
+//     - route_source: string (required, 1..64 chars, immutable)
+//     - route_confidence: number (required, 0.0..1.0, immutable)
+//     - weather_risk: string (required, enum: CRITICAL, HIGH, MODERATE, LOW, immutable)
+//     - intersects_hazard: bool (required, immutable)
+//     - status: string (required, strict state machine transitions)
+//     - rationale: string (required, 1..500 chars, immutable)
+//     - rejection_reason: string|null (optional, 1..300 chars when REJECTED)
+//     - failure_reason: string|null (optional, 1..300 chars when FAILED)
+//     - milestones: list<DeliveryMilestone> (required, append-only, max 12; actor == request.auth.uid)
+//     - created_at: timestamp (required, recent on create, immutable)
+//     - updated_at: timestamp (required, recent on create/update)
+//     - is_simulated: bool (optional, immutable)
+//
+// Collection: documents/{documentId}
+//   Fields:
+//     - id: string (optional, must match documentId, immutable)
+//     - owner_uid: string (required, valid ID == request.auth.uid on create, immutable)
+//     - incident_id: string (required, valid ID of existing incident, immutable)
+//     - delivery_id: string|null (optional, valid ID of existing delivery)
+//     - storage_path: string (required, scoped to incident_id + owner_uid, immutable)
+//     - content_type: string (required, allowlisted safe MIME types, immutable)
+//     - size_bytes: int (required, 1..26214400 [25 MB], immutable)
+//     - filename: string (optional, 1..150 chars)
+//     - title: string (optional, 1..120 chars)
+//     - description: string (optional, 0..500 chars)
+//     - created_at: timestamp (required, recent on create, immutable)
+//     - updated_at: timestamp (optional, recent on update)
+//
+// Collection: agent_runs/{runId}
+//   - Append-only from Backend Admin SDK. Client reads allowed for authorized staff. All client writes denied.
+//
+// Collection: audit_logs/{logId}
+//   - Append-only from Backend Admin SDK. Client reads allowed for admin/controller. All client writes denied.
+//
+// Collection: app_settings/{settingId}
+//   - Allowed settingId values: 'demand_weights', 'system_config', 'active_scenario'
+//   - Read: authorized staff. Create/Update: admin only. Delete: denied.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function hasRole(role) {
+      return isAuthenticated() &&
+             'role' in request.auth.token &&
+             request.auth.token.role == role;
+    }
+
+    function hasAnyRole(roles) {
+      return isAuthenticated() &&
+             'role' in request.auth.token &&
+             request.auth.token.role in roles;
+    }
+
+    function isAdmin() {
+      return hasRole('admin');
+    }
+
+    function isController() {
+      return hasRole('controller');
+    }
+
+    function isWarehouseOperator() {
+      return hasRole('warehouse_operator');
+    }
+
+    function isResponder() {
+      return hasRole('responder');
+    }
+
+    function isAuthorizedStaff() {
+      return hasAnyRole(['admin', 'controller', 'warehouse_operator', 'responder']);
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+             id.size() >= 1 &&
+             id.size() <= 64 &&
+             id.matches("^[a-zA-Z0-9_-]+$");
+    }
+
+    function isValidUid(uid) {
+      return uid is string &&
+             uid.size() >= 1 &&
+             uid.size() <= 128 &&
+             uid.matches("^[a-zA-Z0-9_-]+$");
+    }
+
+    function isDocIdMatchingIfPresent(data, docId) {
+      return !('id' in data) || (isValidId(data.id) && data.id == docId);
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalNullableString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalNullableId(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidId(data[field]);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidOptionalDataSource(data) {
+      return !('data_source' in data) ||
+             data.data_source in ['scenario-sample', 'manual-entry'];
+    }
+
+    function isRecentTimestamp(ts) {
+      return ts is timestamp &&
+             ts > request.time - duration.value(5, 'm') &&
+             ts <= request.time + duration.value(1, 'm');
+    }
+
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data) || data[field] is timestamp;
+    }
+
+    function isValidOptionalRecentTimestamp(data, field) {
+      return !(field in data) || isRecentTimestamp(data[field]);
+    }
+
+    function isUpdatedAtValidIfChanged() {
+      return !('updated_at' in request.resource.data.diff(resource.data).affectedKeys()) ||
+             isRecentTimestamp(request.resource.data.updated_at);
+    }
+
+    function isValidCoordinates(coords) {
+      return coords is map &&
+             coords.keys().hasAll(['lat', 'lon']) &&
+             coords.keys().hasOnly(['lat', 'lon']) &&
+             coords.lat is number && coords.lat >= -90.0 && coords.lat <= 90.0 &&
+             coords.lon is number && coords.lon >= -180.0 && coords.lon <= 180.0;
+    }
+
+    function isValidSupplyBundle(bundle) {
+      return bundle is map &&
+             bundle.keys().hasAll(['water_liters', 'food_packs', 'medical_kits']) &&
+             bundle.keys().hasOnly(['water_liters', 'food_packs', 'medical_kits']) &&
+             bundle.water_liters is int && bundle.water_liters >= 0 && bundle.water_liters <= 50000000 &&
+             bundle.food_packs is int && bundle.food_packs >= 0 && bundle.food_packs <= 50000000 &&
+             bundle.medical_kits is int && bundle.medical_kits >= 0 && bundle.medical_kits <= 5000000;
+    }
+
+    function isValidSeverityTier(tier) {
+      return tier in ['CRITICAL', 'HIGH', 'MODERATE', 'LOW'];
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidIncident(incidentId, data) {
+      let allowed = [
+        'id', 'title', 'incident_type', 'location_name', 'region', 'country',
+        'coordinates', 'severity_score', 'affected_population', 'status',
+        'notes', 'created_at', 'updated_at', 'is_simulated', 'data_source'
+      ];
+      let required = ['title', 'coordinates', 'severity_score', 'status', 'created_at'];
+      return isValidId(incidentId) &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isDocIdMatchingIfPresent(data, incidentId) &&
+             isValidString(data.title, 3, 120) &&
+             isValidOptionalString(data, 'incident_type', 2, 80) &&
+             isValidOptionalString(data, 'location_name', 2, 120) &&
+             isValidOptionalString(data, 'region', 0, 100) &&
+             isValidOptionalString(data, 'country', 0, 100) &&
+             isValidCoordinates(data.coordinates) &&
+             data.severity_score is number &&
+             data.severity_score >= 0.05 && data.severity_score <= 1.0 &&
+             (!('affected_population' in data) ||
+              (data.affected_population is int &&
+               data.affected_population >= 1 &&
+               data.affected_population <= 50000000)) &&
+             data.status in ['ACTIVE', 'MONITORING', 'RESOLVED'] &&
+             isValidOptionalString(data, 'notes', 0, 500) &&
+             data.created_at is timestamp &&
+             isValidOptionalTimestamp(data, 'updated_at') &&
+             isValidOptionalBool(data, 'is_simulated') &&
+             isValidOptionalDataSource(data);
+    }
+
+    function isValidCommunity(communityId, data) {
+      let allowed = [
+        'id', 'incident_id', 'name', 'district', 'coordinates', 'population',
+        'severity_score', 'vulnerability_index', 'available_supplies', 'notes',
+        'created_at', 'updated_at', 'is_simulated', 'data_source'
+      ];
+      let required = [
+        'incident_id', 'name', 'coordinates', 'population',
+        'severity_score', 'vulnerability_index', 'available_supplies'
+      ];
+      return isValidId(communityId) &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isDocIdMatchingIfPresent(data, communityId) &&
+             isValidId(data.incident_id) &&
+             isValidString(data.name, 2, 120) &&
+             isValidOptionalString(data, 'district', 0, 100) &&
+             isValidCoordinates(data.coordinates) &&
+             data.population is int && data.population >= 1 && data.population <= 20000000 &&
+             data.severity_score is number && data.severity_score >= 0.05 && data.severity_score <= 1.0 &&
+             data.vulnerability_index is number && data.vulnerability_index >= 0.0 && data.vulnerability_index <= 1.0 &&
+             isValidSupplyBundle(data.available_supplies) &&
+             isValidOptionalString(data, 'notes', 0, 400) &&
+             (!('created_at' in data) || data.created_at is timestamp) &&
+             isValidOptionalTimestamp(data, 'updated_at') &&
+             isValidOptionalBool(data, 'is_simulated') &&
+             isValidOptionalDataSource(data);
+    }
+
+    function isValidWarehouse(warehouseId, data) {
+      let allowed = [
+        'id', 'name', 'region', 'country', 'coordinates', 'initial_stock',
+        'available_stock', 'reserved_stock', 'dispatched_stock',
+        'created_at', 'updated_at', 'is_simulated', 'data_source'
+      ];
+      let required = [
+        'name', 'coordinates', 'available_stock', 'reserved_stock', 'dispatched_stock'
+      ];
+      return isValidId(warehouseId) &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isDocIdMatchingIfPresent(data, warehouseId) &&
+             isValidString(data.name, 2, 120) &&
+             isValidOptionalString(data, 'region', 0, 100) &&
+             isValidOptionalString(data, 'country', 0, 100) &&
+             isValidCoordinates(data.coordinates) &&
+             (!('initial_stock' in data) || isValidSupplyBundle(data.initial_stock)) &&
+             isValidSupplyBundle(data.available_stock) &&
+             isValidSupplyBundle(data.reserved_stock) &&
+             isValidSupplyBundle(data.dispatched_stock) &&
+             (!('created_at' in data) || data.created_at is timestamp) &&
+             isValidOptionalTimestamp(data, 'updated_at') &&
+             isValidOptionalBool(data, 'is_simulated') &&
+             isValidOptionalDataSource(data);
+    }
+
+    function isValidVehicle(vehicleId, data) {
+      let allowed = [
+        'id', 'callsign', 'vehicle_type', 'driver_name', 'home_warehouse_id',
+        'coordinates', 'capacity_kg', 'status', 'assigned_delivery_id',
+        'breakdown_reason', 'is_simulated', 'tracking_mode',
+        'created_at', 'updated_at'
+      ];
+      let required = [
+        'callsign', 'vehicle_type', 'home_warehouse_id',
+        'coordinates', 'capacity_kg', 'status'
+      ];
+      return isValidId(vehicleId) &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isDocIdMatchingIfPresent(data, vehicleId) &&
+             isValidString(data.callsign, 2, 100) &&
+             isValidString(data.vehicle_type, 2, 60) &&
+             isValidOptionalString(data, 'driver_name', 2, 80) &&
+             isValidId(data.home_warehouse_id) &&
+             isValidCoordinates(data.coordinates) &&
+             data.capacity_kg is number && data.capacity_kg > 10.0 && data.capacity_kg <= 100000.0 &&
+             data.status in ['AVAILABLE', 'ASSIGNED', 'EN_ROUTE', 'UNAVAILABLE'] &&
+             isValidOptionalNullableId(data, 'assigned_delivery_id') &&
+             isValidOptionalNullableString(data, 'breakdown_reason', 0, 300) &&
+             isValidOptionalBool(data, 'is_simulated') &&
+             (!('tracking_mode' in data) ||
+              data.tracking_mode in ['simulated-position', 'depot-standby']) &&
+             (!('created_at' in data) || data.created_at is timestamp) &&
+             isValidOptionalTimestamp(data, 'updated_at');
+    }
+
+    function isValidHazard(hazardId, data) {
+      let allowed = [
+        'id', 'name', 'hazard_type', 'coordinates', 'radius_km', 'polygon',
+        'active', 'description', 'created_at', 'updated_at',
+        'is_simulated', 'data_source'
+      ];
+      let required = [
+        'name', 'hazard_type', 'coordinates', 'radius_km', 'active', 'description'
+      ];
+      return isValidId(hazardId) &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isDocIdMatchingIfPresent(data, hazardId) &&
+             isValidString(data.name, 2, 200) &&
+             data.hazard_type in ['road_closure', 'flood_zone', 'landslide', 'storm_surge'] &&
+             isValidCoordinates(data.coordinates) &&
+             data.radius_km is number && data.radius_km > 0.05 && data.radius_km <= 100.0 &&
+             (!('polygon' in data) || (
+               data.polygon is list &&
+               data.polygon.size() >= 3 &&
+               data.polygon.size() <= 50 &&
+               isValidCoordinates(data.polygon[0]) &&
+               isValidCoordinates(data.polygon[1]) &&
+               isValidCoordinates(data.polygon[2])
+             )) &&
+             data.active is bool &&
+             isValidString(data.description, 0, 500) &&
+             (!('created_at' in data) || data.created_at is timestamp) &&
+             isValidOptionalTimestamp(data, 'updated_at') &&
+             isValidOptionalBool(data, 'is_simulated') &&
+             isValidOptionalDataSource(data);
+    }
+
+    function isValidDeliveryMilestone(m, expectedStatus) {
+      return m is map &&
+             m.keys().hasAll(['status', 'timestamp', 'note', 'actor']) &&
+             m.keys().hasOnly(['status', 'timestamp', 'note', 'actor']) &&
+             m.status == expectedStatus &&
+             m.timestamp is timestamp &&
+             isRecentTimestamp(m.timestamp) &&
+             isValidString(m.note, 1, 300) &&
+             m.actor is string &&
+             m.actor == request.auth.uid;
+    }
+
+    function isValidDelivery(deliveryId, data) {
+      let allowed = [
+        'id', 'incident_id', 'source_warehouse_id', 'source_warehouse_name',
+        'destination_community_id', 'destination_community_name', 'vehicle_id',
+        'vehicle_callsign', 'supplies', 'payload_weight_kg', 'priority_score',
+        'priority_tier', 'distance_km', 'eta_minutes', 'route_id', 'route_source',
+        'route_confidence', 'weather_risk', 'intersects_hazard', 'status',
+        'rationale', 'rejection_reason', 'failure_reason', 'milestones',
+        'created_at', 'updated_at', 'is_simulated'
+      ];
+      let required = [
+        'incident_id', 'source_warehouse_id', 'source_warehouse_name',
+        'destination_community_id', 'destination_community_name', 'vehicle_id',
+        'vehicle_callsign', 'supplies', 'payload_weight_kg', 'priority_score',
+        'priority_tier', 'distance_km', 'eta_minutes', 'route_id', 'route_source',
+        'route_confidence', 'weather_risk', 'intersects_hazard', 'status',
+        'rationale', 'milestones', 'created_at', 'updated_at'
+      ];
+      return isValidId(deliveryId) &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isDocIdMatchingIfPresent(data, deliveryId) &&
+             isValidId(data.incident_id) &&
+             isValidId(data.source_warehouse_id) &&
+             isValidString(data.source_warehouse_name, 2, 120) &&
+             isValidId(data.destination_community_id) &&
+             isValidString(data.destination_community_name, 2, 120) &&
+             isValidId(data.vehicle_id) &&
+             isValidString(data.vehicle_callsign, 2, 100) &&
+             isValidSupplyBundle(data.supplies) &&
+             data.payload_weight_kg is number && data.payload_weight_kg > 0.0 && data.payload_weight_kg <= 100000.0 &&
+             data.priority_score is number && data.priority_score >= 0.0 && data.priority_score <= 10.0 &&
+             isValidSeverityTier(data.priority_tier) &&
+             data.distance_km is number && data.distance_km >= 0.0 && data.distance_km <= 20000.0 &&
+             data.eta_minutes is number && data.eta_minutes >= 0.0 && data.eta_minutes <= 50000.0 &&
+             isValidString(data.route_id, 1, 64) &&
+             isValidString(data.route_source, 1, 64) &&
+             data.route_confidence is number && data.route_confidence >= 0.0 && data.route_confidence <= 1.0 &&
+             isValidSeverityTier(data.weather_risk) &&
+             data.intersects_hazard is bool &&
+             data.status in [
+               'PENDING_APPROVAL', 'APPROVED', 'REJECTED',
+               'DISPATCHED', 'IN_TRANSIT', 'DELIVERED', 'FAILED'
+             ] &&
+             isValidString(data.rationale, 1, 500) &&
+             isValidOptionalNullableString(data, 'rejection_reason', 1, 300) &&
+             isValidOptionalNullableString(data, 'failure_reason', 1, 300) &&
+             data.milestones is list &&
+             data.milestones.size() <= 12 &&
+             data.created_at is timestamp &&
+             data.updated_at is timestamp &&
+             isValidOptionalBool(data, 'is_simulated');
+    }
+
+    function isValidDeliveryTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      let immutableDeliveryFields = [
+        'id', 'incident_id', 'source_warehouse_id', 'source_warehouse_name',
+        'destination_community_id', 'destination_community_name', 'vehicle_id',
+        'vehicle_callsign', 'supplies', 'payload_weight_kg', 'priority_score',
+        'priority_tier', 'distance_km', 'eta_minutes', 'route_id', 'route_source',
+        'route_confidence', 'weather_risk', 'intersects_hazard', 'rationale',
+        'created_at', 'is_simulated'
+      ];
+      let isControllerApproval =
+        (isAdmin() || isController()) &&
+        prev == 'PENDING_APPROVAL' &&
+        (
+          next == 'APPROVED' ||
+          (next == 'REJECTED' &&
+           isValidString(request.resource.data.rejection_reason, 1, 300))
+        );
+      let isResponderAdvance =
+        (isAdmin() || isResponder()) &&
+        (
+          (prev == 'APPROVED' && next == 'DISPATCHED') ||
+          (prev == 'DISPATCHED' && next == 'IN_TRANSIT') ||
+          (prev == 'IN_TRANSIT' && next == 'DELIVERED')
+        );
+      let isFailureReport =
+        (isAdmin() || isResponder() || isController()) &&
+        prev in ['APPROVED', 'DISPATCHED', 'IN_TRANSIT'] &&
+        next == 'FAILED' &&
+        isValidString(request.resource.data.failure_reason, 1, 300);
+      let isMilestoneAppended =
+        request.resource.data.milestones.size() == resource.data.milestones.size() + 1 &&
+        (resource.data.milestones.size() == 0 ||
+         request.resource.data.milestones[0:resource.data.milestones.size()] == resource.data.milestones) &&
+        isValidDeliveryMilestone(
+          request.resource.data.milestones[request.resource.data.milestones.size() - 1],
+          next
+        );
+      let isReasonFieldsConsistent =
+        (next == 'REJECTED' ||
+         request.resource.data.get('rejection_reason', null) == resource.data.get('rejection_reason', null)) &&
+        (next == 'FAILED' ||
+         request.resource.data.get('failure_reason', null) == resource.data.get('failure_reason', null));
+      return areImmutableFieldsUnchanged(immutableDeliveryFields) &&
+             (isControllerApproval || isResponderAdvance || isFailureReport) &&
+             isReasonFieldsConsistent &&
+             isRecentTimestamp(request.resource.data.updated_at) &&
+             request.resource.data.updated_at >= resource.data.updated_at &&
+             isMilestoneAppended;
+    }
+
+    function isValidDocumentStoragePath(data) {
+      return data.storage_path is string &&
+             data.storage_path.size() >= 5 &&
+             data.storage_path.size() <= 300 &&
+             !data.storage_path.matches(".*\\.\\..*") &&
+             (
+               data.storage_path.matches(
+                 "^incidents/" + data.incident_id + "/" + data.owner_uid + "/[a-zA-Z0-9._-]+$"
+               ) ||
+               data.storage_path.matches(
+                 "^users/" + data.owner_uid + "/incidents/" + data.incident_id + "/[a-zA-Z0-9._-]+$"
+               )
+             );
+    }
+
+    function isValidDocument(documentId, data) {
+      let allowed = [
+        'id', 'owner_uid', 'incident_id', 'delivery_id', 'storage_path',
+        'content_type', 'size_bytes', 'filename', 'title', 'description',
+        'created_at', 'updated_at'
+      ];
+      let required = [
+        'owner_uid', 'incident_id', 'storage_path',
+        'content_type', 'size_bytes', 'created_at'
+      ];
+      let allowedContentTypes = [
+        'image/jpeg', 'image/png', 'image/webp',
+        'application/pdf', 'text/plain', 'text/csv', 'application/json'
+      ];
+      return isValidId(documentId) &&
+             hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             isDocIdMatchingIfPresent(data, documentId) &&
+             isValidUid(data.owner_uid) &&
+             isValidId(data.incident_id) &&
+             isValidOptionalNullableId(data, 'delivery_id') &&
+             isValidDocumentStoragePath(data) &&
+             data.content_type in allowedContentTypes &&
+             data.size_bytes is int && data.size_bytes > 0 && data.size_bytes <= 26214400 &&
+             isValidOptionalString(data, 'filename', 1, 150) &&
+             isValidOptionalString(data, 'title', 1, 120) &&
+             isValidOptionalString(data, 'description', 0, 500) &&
+             data.created_at is timestamp &&
+             isValidOptionalTimestamp(data, 'updated_at');
+    }
+
+    function isValidDemandWeights(data) {
+      let allowed = [
+        'severity_weight', 'vulnerability_weight', 'population_weight',
+        'deficit_weight', 'created_at', 'updated_at', 'updated_by'
+      ];
+      let required = [
+        'severity_weight', 'vulnerability_weight', 'population_weight', 'deficit_weight'
+      ];
+      return hasRequiredFields(data, required) &&
+             hasOnlyAllowedFields(data, allowed) &&
+             data.severity_weight is number && data.severity_weight >= 0.0 && data.severity_weight <= 1.0 &&
+             data.vulnerability_weight is number && data.vulnerability_weight >= 0.0 && data.vulnerability_weight <= 1.0 &&
+             data.population_weight is number && data.population_weight >= 0.0 && data.population_weight <= 1.0 &&
+             data.deficit_weight is number && data.deficit_weight >= 0.0 && data.deficit_weight <= 1.0 &&
+             (data.severity_weight + data.vulnerability_weight + data.population_weight + data.deficit_weight) > 0.0 &&
+             (!('created_at' in data) || data.created_at is timestamp) &&
+             isValidOptionalTimestamp(data, 'updated_at') &&
+             (!('updated_by' in data) || data.updated_by == request.auth.uid);
+    }
+
+    function isValidSystemConfig(data) {
+      let allowed = [
+        'active_scenario_id', 'simulation_tick', 'weather_cache_ttl_seconds',
+        'created_at', 'updated_at', 'updated_by'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+             data.keys().size() > 0 &&
+             (!('active_scenario_id' in data) || isValidId(data.active_scenario_id)) &&
+             (!('simulation_tick' in data) ||
+              (data.simulation_tick is int && data.simulation_tick >= 0 && data.simulation_tick <= 100000000)) &&
+             (!('weather_cache_ttl_seconds' in data) ||
+              (data.weather_cache_ttl_seconds is int &&
+               data.weather_cache_ttl_seconds >= 30 &&
+               data.weather_cache_ttl_seconds <= 86400)) &&
+             (!('created_at' in data) || data.created_at is timestamp) &&
+             isValidOptionalTimestamp(data, 'updated_at') &&
+             (!('updated_by' in data) || data.updated_by == request.auth.uid);
+    }
+
+    function isValidAppSetting(settingId, data) {
+      return (settingId == 'demand_weights' && isValidDemandWeights(data)) ||
+             (settingId in ['system_config', 'active_scenario'] && isValidSystemConfig(data));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Emergency Incidents: readable by all authorized staff; created/updated by controller or admin
+    match /incidents/{incidentId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if (isAdmin() || isController()) &&
+                       isValidIncident(incidentId, request.resource.data) &&
+                       isRecentTimestamp(request.resource.data.created_at) &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'updated_at');
+      allow update: if (isAdmin() || isController()) &&
+                       isValidIncident(incidentId, request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'created_at']) &&
+                       isUpdatedAtValidIfChanged();
+      allow delete: if isAdmin();
+    }
+
+    // Affected Communities: linked by incident_id; created/updated by controller or admin
+    match /affected_communities/{communityId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if (isAdmin() || isController()) &&
+                       isValidCommunity(communityId, request.resource.data) &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'created_at') &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'updated_at') &&
+                       existsAfter(/databases/$(database)/documents/incidents/$(request.resource.data.incident_id));
+      allow update: if (isAdmin() || isController()) &&
+                       isValidCommunity(communityId, request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'incident_id', 'created_at']) &&
+                       isUpdatedAtValidIfChanged();
+      allow delete: if isAdmin();
+    }
+
+    // Warehouses: warehouse_operator may ONLY update available_stock (+ updated_at);
+    // reserved_stock and dispatched_stock are protected from unauthorized client tampering.
+    match /warehouses/{warehouseId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if isAdmin() &&
+                       isValidWarehouse(warehouseId, request.resource.data) &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'created_at') &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'updated_at');
+      allow update: if isValidWarehouse(warehouseId, request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'created_at']) &&
+                       isUpdatedAtValidIfChanged() &&
+                       (
+                         isAdmin() ||
+                         (
+                           isWarehouseOperator() &&
+                           request.resource.data.diff(resource.data).affectedKeys()
+                             .hasOnly(['available_stock', 'updated_at'])
+                         )
+                       );
+      allow delete: if isAdmin();
+    }
+
+    // Vehicles: warehouse_operator can register standby vehicles and toggle standby/breakdown;
+    // assigned/en-route dispatch assignments cannot be altered by warehouse_operator.
+    match /vehicles/{vehicleId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if (isAdmin() || isWarehouseOperator()) &&
+                       isValidVehicle(vehicleId, request.resource.data) &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'created_at') &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'updated_at') &&
+                       existsAfter(/databases/$(database)/documents/warehouses/$(request.resource.data.home_warehouse_id)) &&
+                       (
+                         isAdmin() ||
+                         (
+                           request.resource.data.status == 'AVAILABLE' &&
+                           (!('assigned_delivery_id' in request.resource.data) ||
+                            request.resource.data.assigned_delivery_id == null)
+                         )
+                       );
+      allow update: if isValidVehicle(vehicleId, request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'created_at']) &&
+                       isUpdatedAtValidIfChanged() &&
+                       (
+                         isAdmin() ||
+                         (
+                           isWarehouseOperator() &&
+                           resource.data.status in ['AVAILABLE', 'UNAVAILABLE'] &&
+                           request.resource.data.status in ['AVAILABLE', 'UNAVAILABLE'] &&
+                           request.resource.data.diff(resource.data).affectedKeys()
+                             .hasOnly(['driver_name', 'coordinates', 'status', 'breakdown_reason', 'tracking_mode', 'updated_at'])
+                         )
+                       );
+      allow delete: if isAdmin();
+    }
+
+    // Hazard Zones & Road Closures: managed by controller or admin
+    match /hazards/{hazardId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if (isAdmin() || isController()) &&
+                       isValidHazard(hazardId, request.resource.data) &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'created_at') &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'updated_at');
+      allow update: if (isAdmin() || isController()) &&
+                       isValidHazard(hazardId, request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'created_at']) &&
+                       isUpdatedAtValidIfChanged();
+      allow delete: if isAdmin();
+    }
+
+    // Delivery Proposals & Milestone State Transitions:
+    //   * Create: admin/backend only (initial status must be PENDING_APPROVAL)
+    //   * Approve / Reject: controller or admin
+    //   * Advance Milestones (DISPATCHED -> IN_TRANSIT -> DELIVERED): responder or admin
+    //   * Report Failed: responder, controller, or admin
+    match /deliveries/{deliveryId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if isAdmin() &&
+                       isValidDelivery(deliveryId, request.resource.data) &&
+                       request.resource.data.status == 'PENDING_APPROVAL' &&
+                       request.resource.data.milestones.size() <= 1 &&
+                       (request.resource.data.milestones.size() == 0 ||
+                        isValidDeliveryMilestone(request.resource.data.milestones[0], 'PENDING_APPROVAL')) &&
+                       isRecentTimestamp(request.resource.data.created_at) &&
+                       isRecentTimestamp(request.resource.data.updated_at);
+      allow update: if isValidDelivery(deliveryId, request.resource.data) &&
+                       isValidDeliveryTransition();
+      allow delete: if isAdmin();
+    }
+
+    // Supporting Incident Documents (metadata linked to Cloud Storage objects):
+    //   * Responders, controllers, and admins can upload metadata scoped to their own UID
+    //   * Core linkage and storage metadata fields are immutable after creation
+    match /documents/{documentId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if hasAnyRole(['admin', 'controller', 'responder']) &&
+                       isValidDocument(documentId, request.resource.data) &&
+                       request.resource.data.owner_uid == request.auth.uid &&
+                       isRecentTimestamp(request.resource.data.created_at) &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'updated_at') &&
+                       exists(/databases/$(database)/documents/incidents/$(request.resource.data.incident_id)) &&
+                       (!('delivery_id' in request.resource.data) ||
+                        request.resource.data.delivery_id == null ||
+                        exists(/databases/$(database)/documents/deliveries/$(request.resource.data.delivery_id)));
+      allow update: if (isAdmin() ||
+                        (hasAnyRole(['controller', 'responder']) &&
+                         isOwner(resource.data.owner_uid))) &&
+                       isValidDocument(documentId, request.resource.data) &&
+                       areImmutableFieldsUnchanged([
+                         'id', 'owner_uid', 'incident_id', 'storage_path',
+                         'content_type', 'size_bytes', 'created_at'
+                       ]) &&
+                       isUpdatedAtValidIfChanged();
+      allow delete: if isAdmin() ||
+                       (hasAnyRole(['controller', 'responder']) &&
+                        isOwner(resource.data.owner_uid));
+    }
+
+    // Orchestrator Execution Traces: backend Admin SDK append-only; read-only for authorized staff
+    match /agent_runs/{runId} {
+      allow read: if isAuthorizedStaff();
+      allow create, update, delete: if false;
+    }
+
+    // Immutable Audit Logs: backend Admin SDK append-only; read-only for admin/controller
+    match /audit_logs/{logId} {
+      allow read: if isAdmin() || isController();
+      allow create, update, delete: if false;
+    }
+
+    // Global Application Settings & Demand Weights: admin-only writes; read by authorized staff
+    match /app_settings/{settingId} {
+      allow read: if isAuthorizedStaff();
+      allow create: if isAdmin() &&
+                       isValidAppSetting(settingId, request.resource.data) &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'created_at') &&
+                       isValidOptionalRecentTimestamp(request.resource.data, 'updated_at');
+      allow update: if isAdmin() &&
+                       isValidAppSetting(settingId, request.resource.data) &&
+                       areImmutableFieldsUnchanged(['created_at']) &&
+                       isUpdatedAtValidIfChanged();
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny-All Fallback
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

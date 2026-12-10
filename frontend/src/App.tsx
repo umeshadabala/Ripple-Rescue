@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CloudRain,
@@ -11,10 +11,11 @@ import {
   Radio,
   RotateCcw,
   Route,
+  Shield,
   Truck,
   X,
 } from "lucide-react";
-import { apiClient } from "./api/client";
+import { apiClient, getActiveDevRole, setActiveDevRole } from "./api/client";
 import { useRealtimeEvents } from "./hooks/useRealtimeEvents";
 import type {
   DashboardResponse,
@@ -22,13 +23,27 @@ import type {
   DemandWeights,
   IncidentLifecycleStatus,
   SupplyBundle,
+  UserRole,
 } from "./types/api";
-import { CommandCentreScreen } from "./screens/CommandCentreScreen";
-import { LiveIncidentsScreen } from "./screens/LiveIncidentsScreen";
-import { ResourceInventoryScreen } from "./screens/ResourceInventoryScreen";
-import { FleetOperationsScreen } from "./screens/FleetOperationsScreen";
-import { DeliveryPlanningScreen } from "./screens/DeliveryPlanningScreen";
-import { AgentNetworkScreen } from "./screens/AgentNetworkScreen";
+
+const CommandCentreScreen = lazy(() =>
+  import("./screens/CommandCentreScreen").then((m) => ({ default: m.CommandCentreScreen }))
+);
+const LiveIncidentsScreen = lazy(() =>
+  import("./screens/LiveIncidentsScreen").then((m) => ({ default: m.LiveIncidentsScreen }))
+);
+const ResourceInventoryScreen = lazy(() =>
+  import("./screens/ResourceInventoryScreen").then((m) => ({ default: m.ResourceInventoryScreen }))
+);
+const FleetOperationsScreen = lazy(() =>
+  import("./screens/FleetOperationsScreen").then((m) => ({ default: m.FleetOperationsScreen }))
+);
+const DeliveryPlanningScreen = lazy(() =>
+  import("./screens/DeliveryPlanningScreen").then((m) => ({ default: m.DeliveryPlanningScreen }))
+);
+const AgentNetworkScreen = lazy(() =>
+  import("./screens/AgentNetworkScreen").then((m) => ({ default: m.AgentNetworkScreen }))
+);
 
 type ScreenId = "command" | "incidents" | "inventory" | "fleet" | "deliveries" | "agents";
 
@@ -49,13 +64,17 @@ export function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [activeRole, setActiveRole] = useState<UserRole>(getActiveDevRole());
 
-  const loadDashboard = useCallback(async () => {
+  const loadDashboard = useCallback(async (signal?: AbortSignal) => {
     try {
-      const data = await apiClient.getDashboard();
+      const data = await apiClient.getDashboard(signal);
       setDashboard(data);
       setErrorMsg(null);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
       setErrorMsg(err instanceof Error ? err.message : "Failed to load operational state.");
     } finally {
       setLoading(false);
@@ -63,8 +82,16 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void loadDashboard();
+    const controller = new AbortController();
+    void loadDashboard(controller.signal);
+    return () => controller.abort();
   }, [loadDashboard]);
+
+  const handleRoleChange = (nextRole: UserRole) => {
+    setActiveDevRole(nextRole);
+    setActiveRole(nextRole);
+    setStatusNotice(`Switched operator RBAC header role to '${nextRole}' (backend-enforced).`);
+  };
 
   const { connectionState, recentEvents, liveAgentBanner } = useRealtimeEvents(
     useCallback(() => {
@@ -362,6 +389,29 @@ export function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-xs bg-[#161C2A] border border-[#232A3B] rounded px-2 py-1">
+              <Shield className="w-3.5 h-3.5 text-[#EA580C]" aria-hidden="true" />
+              <span className="sr-only">Active RBAC Role</span>
+              <select
+                aria-label="Operator RBAC Role"
+                value={activeRole}
+                onChange={(e) => handleRoleChange(e.target.value as UserRole)}
+                className="bg-transparent text-xs font-mono text-[#E2E8F0] focus:outline-none"
+              >
+                <option value="controller" className="bg-[#111622] text-[#E2E8F0]">
+                  Role: controller
+                </option>
+                <option value="admin" className="bg-[#111622] text-[#E2E8F0]">
+                  Role: admin
+                </option>
+                <option value="warehouse_operator" className="bg-[#111622] text-[#E2E8F0]">
+                  Role: warehouse_operator
+                </option>
+                <option value="responder" className="bg-[#111622] text-[#E2E8F0]">
+                  Role: responder
+                </option>
+              </select>
+            </label>
             {dashboard && (
               <label className="inline-flex items-center gap-1.5 text-xs bg-[#161C2A] border border-[#232A3B] rounded px-2 py-1">
                 <Globe className="w-3.5 h-3.5 text-[#38BDF8]" aria-hidden="true" />
@@ -471,7 +521,13 @@ export function App() {
               </button>
             </div>
           ) : (
-            <>
+            <Suspense
+              fallback={
+                <div className="bg-[#111622] border border-[#232A3B] rounded p-6 text-center text-xs font-mono text-[#94A3B8]">
+                  Loading workspace module...
+                </div>
+              }
+            >
               {activeScreen === "command" && (
                 <CommandCentreScreen
                   data={dashboard}
@@ -528,7 +584,7 @@ export function App() {
                   onRunPipeline={handleRunSimulation}
                 />
               )}
-            </>
+            </Suspense>
           )}
         </main>
       </div>

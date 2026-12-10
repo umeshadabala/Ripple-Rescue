@@ -10,8 +10,13 @@ from backend.app.agents.orchestrator import EmergencyOrchestrator
 from backend.app.core.config import Settings
 from backend.app.core.logging import get_logger
 from backend.app.db.database import DatabaseRepository, PersistedSnapshot
+from backend.app.db.repository import PersistenceRepository
+from backend.app.gcp.cloud_logging import log_structured
+from backend.app.gcp.firestore_repo import FirestoreRepository
+from backend.app.gcp.pubsub_service import CloudPubSubService
 from backend.app.models.api import (
     AgentsResponse,
+    AuditLogsPageResponse,
     CreateCommunityRequest,
     CreateIncidentRequest,
     CreateVehicleRequest,
@@ -77,22 +82,45 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _select_repository(settings: Settings) -> PersistenceRepository:
+    """Choose Firestore when configured/reachable or fall back to SQLAlchemy DB."""
+    if settings.persistence_backend == "firestore" or (
+        settings.persistence_backend == "auto" and bool((settings.gcp_project_id or "").strip())
+    ):
+        try:
+            repo = FirestoreRepository(
+                project_id=settings.gcp_project_id,
+                database_id=settings.firestore_database,
+            )
+            return repo
+        except Exception as exc:
+            log_structured(
+                logger,
+                20,
+                "Firestore initialization unavailable; falling back to SQLAlchemy repository",
+                error=type(exc).__name__,
+            )
+    return DatabaseRepository(settings.database_url)
+
+
 class SimulationStateStore:
-    """Thread/async-safe operational store backed by SQLAlchemy + EventBus."""
+    """Thread/async-safe operational store backed by PersistenceRepository + EventBus/PubSub."""
 
     def __init__(
         self,
         settings: Settings,
-        db: Optional[DatabaseRepository] = None,
+        db: Optional[PersistenceRepository] = None,
         weather_provider: Optional[WeatherProvider] = None,
         geocoding_provider: Optional[GeocodingProvider] = None,
         routing_provider: Optional[RoutingProvider] = None,
         disaster_feed_provider: Optional[DisasterFeedProvider] = None,
         event_bus: Optional[EventBus] = None,
+        pubsub_service: Optional[CloudPubSubService] = None,
     ) -> None:
         self.settings = settings
-        self.db = db or DatabaseRepository(settings.database_url)
-        self.event_bus = event_bus or EventBus()
+        self.db: PersistenceRepository = db or _select_repository(settings)
+        self.pubsub_service = pubsub_service or CloudPubSubService(settings)
+        self.event_bus = event_bus or EventBus(external_sink=self.pubsub_service.publish_event)
         self.weather_provider = weather_provider or OpenMeteoWeatherProvider(settings)
         self.geocoding_provider = geocoding_provider or CompositeGeocodingProvider(settings)
         self.routing_provider = routing_provider or OSRMRoutingProvider(settings)
@@ -806,6 +834,15 @@ class SimulationStateStore:
                 f"Approved {prop.id} ({prop.source_warehouse_id} -> {prop.destination_community_id}, vehicle {prop.vehicle_id}).",
             )
             self._persist_locked()
+            if isinstance(self.db, FirestoreRepository):
+                self.db.atomic_reserve_delivery(
+                    delivery_id=prop.id,
+                    warehouse_id=wh.id,
+                    vehicle_id=veh.id,
+                    updated_delivery=prop,
+                    updated_warehouse=wh,
+                    updated_vehicle=veh,
+                )
             await self.event_bus.publish(
                 "delivery.approved",
                 {"delivery_id": prop.id, "vehicle_id": veh.id, "warehouse_id": wh.id},
@@ -1009,11 +1046,15 @@ class SimulationStateStore:
             active_road_closures=sum(1 for h in self.hazards if h.active),
         )
 
-        persistence_msg = (
-            "SQLite local persistence enabled (note: Cloud Run container disk is ephemeral across restarts unless DATABASE_URL targets managed PostgreSQL)."
-            if self.db.backend_label == "sqlite-persistent-local"
-            else "Connected to external managed PostgreSQL database."
-        )
+        if self.db.backend_label == "firestore-persistent":
+            persistence_msg = "Connected to Google Cloud Firestore persistent database."
+        elif self.db.backend_label == "postgresql-persistent":
+            persistence_msg = "Connected to external managed PostgreSQL database."
+        else:
+            persistence_msg = (
+                "SQLite local persistence enabled (configure GCP_PROJECT_ID for Firestore "
+                "or DATABASE_URL for managed PostgreSQL in production)."
+            )
 
         return DashboardResponse(
             active_scenario_id=self.active_scenario_id,
@@ -1163,3 +1204,13 @@ class SimulationStateStore:
 
     async def get_events_history(self) -> EventsHistoryResponse:
         return EventsHistoryResponse(events=self.event_bus.get_history())
+
+    async def get_audit_logs_paginated(
+        self, limit: int = 20, offset: int = 0
+    ) -> AuditLogsPageResponse:
+        await self.ensure_initialized()
+        async with self._lock:
+            items = list(reversed(self.audit_log))
+            total = len(items)
+            page = items[offset : offset + limit]
+            return AuditLogsPageResponse(items=page, total=total, limit=limit, offset=offset)

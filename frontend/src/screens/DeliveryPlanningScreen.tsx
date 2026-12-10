@@ -1,6 +1,17 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, FastForward, MapPin, ShieldAlert, Truck, XCircle } from "lucide-react";
-import type { DashboardResponse, DeliveryStatus } from "../types/api";
+import {
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  FastForward,
+  Languages,
+  MapPin,
+  ShieldAlert,
+  Truck,
+  XCircle,
+} from "lucide-react";
+import { apiClient } from "../api/client";
+import type { DashboardResponse, DeliveryStatus, TranslateResponse } from "../types/api";
 import { StatusBadge } from "../components/StatusBadge";
 import { TacticalMap } from "../components/TacticalMap";
 
@@ -48,6 +59,16 @@ export function DeliveryPlanningScreen({
   );
   const [closureRadius, setClosureRadius] = useState("1.0");
   const [rejectReason, setRejectReason] = useState("");
+  const [pageIndex, setPageIndex] = useState(0);
+  const PAGE_SIZE = 5;
+
+  // Cloud Translation multilingual relief notice state
+  const [targetLang, setTargetLang] = useState<"te" | "hi" | "en">("te");
+  const [noticeText, setNoticeText] = useState("");
+  const [translationRes, setTranslationRes] = useState<TranslateResponse | null>(null);
+  const [translationVerified, setTranslationVerified] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!data.deliveries.some((d) => d.id === selectedId)) {
@@ -58,10 +79,48 @@ export function DeliveryPlanningScreen({
   const filteredDeliveries = data.deliveries.filter(
     (d) => statusFilter === "ALL" || d.status === statusFilter
   );
+  const totalPages = Math.max(1, Math.ceil(filteredDeliveries.length / PAGE_SIZE));
+  const safePageIndex = Math.min(pageIndex, totalPages - 1);
+  const paginatedDeliveries = filteredDeliveries.slice(
+    safePageIndex * PAGE_SIZE,
+    safePageIndex * PAGE_SIZE + PAGE_SIZE
+  );
 
   const selectedProposal =
     data.deliveries.find((d) => d.id === selectedId) ?? filteredDeliveries[0] ?? null;
   const selectedNext = selectedProposal ? NEXT_STATUS[selectedProposal.status] : undefined;
+
+  const handleDraftAndTranslate = async (lang: "te" | "hi" | "en") => {
+    setTranslating(true);
+    setTranslateError(null);
+    setTranslationVerified(false);
+    try {
+      let textToTranslate = noticeText.trim();
+      if (!textToTranslate && selectedProposal) {
+        const draft = await apiClient.draftReliefNotice({
+          community_name: selectedProposal.destination_community_name,
+          supplies_summary: `${selectedProposal.supplies.water_liters}L drinking water, ${selectedProposal.supplies.food_packs} food packs, ${selectedProposal.supplies.medical_kits} medical kits`,
+          eta_minutes: selectedProposal.eta_minutes,
+        });
+        textToTranslate = `${draft.english_message} ${draft.safety_note}`;
+        setNoticeText(textToTranslate);
+      } else if (!textToTranslate) {
+        textToTranslate =
+          "Relief Notice: Emergency water and medical supplies staged. Confirm safe corridor before arrival.";
+        setNoticeText(textToTranslate);
+      }
+      const translated = await apiClient.translateNotice({
+        text: textToTranslate,
+        target_language: lang,
+        source_language: "en",
+      });
+      setTranslationRes(translated);
+    } catch (err) {
+      setTranslateError(err instanceof Error ? err.message : "Translation failed.");
+    } finally {
+      setTranslating(false);
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -294,14 +353,14 @@ export function DeliveryPlanningScreen({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#232A3B] tabular-nums">
-                {filteredDeliveries.length === 0 ? (
+                {paginatedDeliveries.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="px-3 py-6 text-center text-[#94A3B8]">
                       No delivery proposals match the current filter.
                     </td>
                   </tr>
                 ) : (
-                  filteredDeliveries.map((prop) => {
+                  paginatedDeliveries.map((prop) => {
                     const isSel = prop.id === selectedProposal?.id;
                     return (
                       <tr
@@ -337,6 +396,33 @@ export function DeliveryPlanningScreen({
               </tbody>
             </table>
           </div>
+          {filteredDeliveries.length > PAGE_SIZE && (
+            <div className="px-3 py-2 bg-[#0F131C] border-t border-[#232A3B] flex items-center justify-between text-[11px] font-mono text-[#94A3B8]">
+              <span>
+                Page {safePageIndex + 1} of {totalPages} ({filteredDeliveries.length} records)
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safePageIndex === 0}
+                  onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#161C2A] border border-[#232A3B] disabled:opacity-40 text-[#E2E8F0]"
+                >
+                  <ChevronLeft className="w-3 h-3" aria-hidden="true" />
+                  <span>Prev</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={safePageIndex >= totalPages - 1}
+                  onClick={() => setPageIndex((p) => Math.min(totalPages - 1, p + 1))}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#161C2A] border border-[#232A3B] disabled:opacity-40 text-[#E2E8F0]"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-3 h-3" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Proposal Detail Inspector */}
@@ -499,6 +585,94 @@ export function DeliveryPlanningScreen({
           )}
         </section>
       </div>
+
+      {/* Multilingual Relief Communication (Vertex AI + Cloud Translation) */}
+      <section
+        aria-label="Multilingual Emergency Relief Communication"
+        className="bg-[#111622] border border-[#232A3B] rounded overflow-hidden"
+      >
+        <div className="px-3 py-2.5 bg-[#161C2A] border-b border-[#232A3B] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Languages className="w-4 h-4 text-[#38BDF8]" aria-hidden="true" />
+            <h2 className="text-xs font-mono font-semibold uppercase tracking-wide">
+              Multilingual Community Relief Notice (Cloud Translation: EN / TE / HI)
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <label className="text-[11px] font-mono flex items-center gap-1.5">
+              <span className="text-[#94A3B8]">Language:</span>
+              <select
+                aria-label="Target notice translation language"
+                value={targetLang}
+                onChange={(e) => setTargetLang(e.target.value as "te" | "hi" | "en")}
+                className="px-2 py-1 rounded bg-[#0B0E14] border border-[#232A3B] text-[11px]"
+              >
+                <option value="te">Telugu (te)</option>
+                <option value="hi">Hindi (hi)</option>
+                <option value="en">English (en)</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={translating}
+              onClick={() => void handleDraftAndTranslate(targetLang)}
+              className="px-2.5 py-1 rounded bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-50 text-white text-[11px] font-semibold"
+            >
+              {translating ? "Translating..." : "Draft & Translate Notice"}
+            </button>
+          </div>
+        </div>
+        <div className="p-3 grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+          <div className="space-y-1.5">
+            <label htmlFor="relief-notice-input" className="font-mono text-[11px] text-[#94A3B8]">
+              Source English Notice (anchored to deterministic cargo quantities)
+            </label>
+            <textarea
+              id="relief-notice-input"
+              rows={3}
+              value={noticeText}
+              onChange={(e) => setNoticeText(e.target.value)}
+              placeholder="Click 'Draft & Translate Notice' to populate from the selected proposal or type a notice..."
+              className="w-full px-2.5 py-1.5 rounded bg-[#0B0E14] border border-[#232A3B] text-xs font-mono"
+            />
+          </div>
+          <div className="space-y-2">
+            {translateError && (
+              <div role="alert" className="text-[#F87171] font-mono text-[11px]">
+                {translateError}
+              </div>
+            )}
+            {translationRes ? (
+              <div className="bg-[#0F131C] border border-[#232A3B] rounded p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#94A3B8]">
+                  <span>
+                    {translationRes.language_name} ({translationRes.provider})
+                  </span>
+                  <span className="text-[#4ADE80]">
+                    Numbers intact: {translationRes.numbers_preserved_intact ? "YES" : "CHECK"}
+                  </span>
+                </div>
+                <p className="text-xs text-[#E2E8F0]">{translationRes.translated_text}</p>
+                <p className="text-[10px] font-mono text-[#FBBF24]">
+                  {translationRes.review_notice}
+                </p>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-[#E2E8F0] pt-1">
+                  <input
+                    type="checkbox"
+                    checked={translationVerified}
+                    onChange={(e) => setTranslationVerified(e.target.checked)}
+                  />
+                  <span>Verified quantities, names &amp; safety instructions before dispatch</span>
+                </label>
+              </div>
+            ) : (
+              <div className="bg-[#0F131C] border border-[#232A3B] rounded p-3 text-[11px] text-[#94A3B8]">
+                Generate a translated relief advisory for local responders and shelter coordinators.
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

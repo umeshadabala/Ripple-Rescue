@@ -398,3 +398,26 @@ class DatabaseRepository:
                 )
 
             session.commit()
+
+    def list_audit_logs_paginated(self, limit: int = 20, offset: int = 0) -> List[AuditLogEntry]:
+        """Return paginated audit log entries ordered newest-first."""
+        with self.session_factory() as session:
+            stmt = (
+                select(AuditLogRow)
+                .order_by(AuditLogRow.timestamp.desc())
+                .offset(max(0, offset))
+                .limit(max(1, min(limit, 100)))
+            )
+            rows = session.scalars(stmt).all()
+            return [
+                AuditLogEntry(
+                    id=r.id,
+                    timestamp=r.timestamp,
+                    actor=r.actor,
+                    action=r.action,
+                    entity_type=r.entity_type,
+                    entity_id=r.entity_id,
+                    detail=r.detail,
+                )
+                for r in rows
+            ]
